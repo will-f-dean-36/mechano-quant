@@ -10,6 +10,10 @@ import loci.formats.ImageReader;
 import loci.plugins.BF;
 import loci.plugins.in.ImporterOptions;
 
+/**
+ * Provide Bio-Formats metadata and a single selected image plane to the batch and review
+ * workflows. Cache per-file metadata separately from decoded pixels.
+ */
 public class BioFormatsPlaneReader implements InputResolver.MetadataProvider {
 
     public static class BioFormatsUnavailableException extends RuntimeException {
@@ -32,10 +36,12 @@ public class BioFormatsPlaneReader implements InputResolver.MetadataProvider {
 
     private final Map<String, FileMetadata> cache = new HashMap<String, FileMetadata>();
 
+    /** Create a plane reader that checks Bio-Formats availability when needed. */
     public BioFormatsPlaneReader() {
         ensureAvailable();
     }
 
+    /** Report a dedicated error when Bio-Formats is absent. */
     private void ensureAvailable() {
         try {
             Class.forName("loci.formats.ImageReader");
@@ -48,11 +54,13 @@ public class BioFormatsPlaneReader implements InputResolver.MetadataProvider {
         }
     }
 
+    /** Read the number of series stored in the selected file. */
     @Override
     public int getSeriesCount(File file) throws Exception {
         return getOrLoadMetadata(file).seriesCount;
     }
 
+    /** Return dimensions for one zero-based series. */
     @Override
     public SeriesMetadata getSeriesMetadata(File file, int seriesIndex) throws Exception {
         final FileMetadata metadata = getOrLoadMetadata(file);
@@ -63,6 +71,7 @@ public class BioFormatsPlaneReader implements InputResolver.MetadataProvider {
         return metadata.series[seriesIndex];
     }
 
+    /** Decode the specified series, channel, and timepoint into one ImageJ plane. */
     public ImagePlus openPlane(File file, int seriesIndex, int channelIndex, int timeIndex) throws Exception {
         // Bio-Formats can read arbitrarily large multidimensional containers; here we
         // restrict it to a single plane so the batch loop only loads what it needs.
@@ -91,6 +100,10 @@ public class BioFormatsPlaneReader implements InputResolver.MetadataProvider {
         return imp;
     }
 
+    /**
+     * Cache metadata by source file so pairing checks do not reopen the same container
+     * repeatedly.
+     */
     private FileMetadata getOrLoadMetadata(File file) throws Exception {
         final String path = file.getAbsolutePath();
         FileMetadata md = cache.get(path);

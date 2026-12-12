@@ -41,6 +41,7 @@ import javax.swing.SwingConstants;
 import javax.swing.border.EmptyBorder;
 public final class MechanoQuantPipeline {
 
+    /** Prevent instantiation of this static processing utility. */
     private MechanoQuantPipeline() {}
 
     private static final float[] SOBEL_X = {
@@ -79,12 +80,14 @@ public final class MechanoQuantPipeline {
              0, -1,  0
     };
 
+    /** Run Classical segmentation against the original image using the supplied parameters. */
     public static MechanoQuantResult run(ImagePlus imp, MechanoQuantParams p) {
         // The simple entry point derives a reusable threshold config from the command
         // parameters, then delegates to the more general overload used by batch mode.
         return run(imp, p, ThresholdConfig.auto(p.thrMethod, p.darkObjects));
     }
 
+    /** Run Classical segmentation against the original image using the supplied parameters. */
     public static MechanoQuantResult run(ImagePlus imp, MechanoQuantParams p, ThresholdConfig thresholdConfig) {
         if (imp == null) {
             IJ.noImage();
@@ -109,6 +112,10 @@ public final class MechanoQuantPipeline {
         return completeSegmentation(work, imp, p, thresholdConfig, gradientSnap, p.pauseThreshold);
     }
 
+    /**
+     * Duplicate the source, calculate the selected edge response, and normalize it for threshold
+     * selection.
+     */
     public static ImagePlus prepareThresholdPreview(ImagePlus imp, EdgeDetector edgeDetector, boolean show) {
         // Batch mode uses this to stop after edge detection but before thresholding.
         // That mirrors the same logical stop-point used in the interactive pipeline.
@@ -127,6 +134,10 @@ public final class MechanoQuantPipeline {
         return work;
     }
 
+    /**
+     * Convert thresholded edges to a binary mask, repair and filter the mask, then return ROIs
+     * and measurements.
+     */
     public static MechanoQuantResult completeSegmentation(
             ImagePlus preparedWork,
             ImagePlus original,
@@ -175,6 +186,7 @@ public final class MechanoQuantPipeline {
         }
     }
 
+    /** Read a displayed threshold from the preview or fall back to the supplied configuration. */
     public static ThresholdConfig captureThresholdConfig(ImagePlus work, ThresholdConfig fallback) {
         // ImageJ stores threshold state on the ImageProcessor, so we read it back from
         // the preview image after the user adjusts the Threshold window.
@@ -192,6 +204,7 @@ public final class MechanoQuantPipeline {
         return ThresholdConfig.manual(base.getMethod(), base.isDarkObjects(), minThreshold, maxThreshold);
     }
 
+    /** Rasterize accepted ROI interiors into an 8-bit mask with foreground value 255. */
     public static ImagePlus buildMaskFromRois(Roi[] rois, int w, int h) {
         // When ROI review changes the accepted shapes, batch mode regenerates the mask
         // and labels from the final ROI set instead of re-running segmentation.
@@ -208,6 +221,7 @@ public final class MechanoQuantPipeline {
         return mask;
     }
 
+    /** Rasterize accepted ROIs as one-based labels and apply the requested display LUT. */
     public static ImagePlus buildLabelsFromRois(Roi[] rois, int w, int h, String labelsLut) {
         ImagePlus labels = buildLabelsFromRoisArray(rois, w, h);
         labels.setTitle("Labels");
@@ -218,6 +232,10 @@ public final class MechanoQuantPipeline {
         return labels;
     }
 
+    /**
+     * Convert thresholded edges to a binary mask, repair and filter the mask, then return ROIs
+     * and measurements.
+     */
     private static MechanoQuantResult completeSegmentation(
             ImagePlus work,
             ImagePlus imp,
@@ -310,6 +328,7 @@ public final class MechanoQuantPipeline {
         return new MechanoQuantResult(mask, labels, roiCount, rm, rt);
     }
 
+    /** Display accepted ROIs on the source using the ROI Manager. */
     private static void showRoiOverlayViaManager(ImagePlus imp, RoiManager roiManager) {
         if (imp == null || roiManager == null) {
             return;
@@ -324,6 +343,7 @@ public final class MechanoQuantPipeline {
         imp.updateAndDraw();
     }
 
+    /** Copy image pixels before running destructive ImageJ operators. */
     private static ImagePlus duplicateForProcessing(ImagePlus imp) {
         ImagePlus work = new Duplicator().run(imp);
         final String sourceTitle = imp != null && imp.getTitle() != null ? imp.getTitle() : "Image";
@@ -331,6 +351,7 @@ public final class MechanoQuantPipeline {
         return work;
     }
 
+    /** Apply the selected detector to the scratch image. */
     private static void applyEdgeDetector(ImagePlus work, EdgeDetector edgeDetector) {
         if (edgeDetector == null) edgeDetector = EdgeDetector.SOBEL;
 
@@ -356,6 +377,7 @@ public final class MechanoQuantPipeline {
         }
     }
 
+    /** Convolve with directional kernels and combine their responses as magnitude. */
     private static void applyGradientMagnitude(ImagePlus work, float[] kx, float[] ky) {
         FloatProcessor base = work.getProcessor().convertToFloatProcessor();
         FloatProcessor gx = (FloatProcessor) base.duplicate();
@@ -375,6 +397,7 @@ public final class MechanoQuantPipeline {
         work.setProcessor(base);
     }
 
+    /** Convolve the work image with the configured Laplacian kernel. */
     private static void applyLaplacian(ImagePlus work, float[] kernel) {
         FloatProcessor base = work.getProcessor().convertToFloatProcessor();
         base.convolve(kernel, 3, 3);
@@ -385,6 +408,7 @@ public final class MechanoQuantPipeline {
         work.setProcessor(base);
     }
 
+    /** Scale the gradient samples to the unit interval for consistent threshold controls. */
     private static void normalizeToUnitRange(ImagePlus work) {
         if (work == null || work.getProcessor() == null) {
             return;
@@ -418,6 +442,7 @@ public final class MechanoQuantPipeline {
         work.setProcessor(normalized);
     }
 
+    /** Set useful display limits for the current gradient preview. */
     private static void autoAdjustDisplayRange(ImagePlus work) {
         if (work == null || work.getProcessor() == null) {
             return;
@@ -427,6 +452,7 @@ public final class MechanoQuantPipeline {
         work.updateAndDraw();
     }
 
+    /** Set the work image threshold and handle an optional interactive threshold stop. */
     private static boolean applyThreshold(ImagePlus work, ThresholdConfig thresholdConfig, boolean pauseThreshold) {
         final ThresholdConfig config = thresholdConfig != null
                 ? thresholdConfig
@@ -451,12 +477,14 @@ public final class MechanoQuantPipeline {
         return true;
     }
 
+    /** Present the interactive threshold controls and report whether processing should continue. */
     private static boolean showSingleImageThresholdDialog() {
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicReference<Boolean> shouldContinue = new AtomicReference<Boolean>(Boolean.TRUE);
         final AtomicBoolean completed = new AtomicBoolean(false);
 
         SwingUtilities.invokeLater(new Runnable() {
+            /** Build the interactive threshold dialog on the Swing event thread. */
             @Override
             public void run() {
                 final JDialog dialog = createCenteredDialog(
@@ -465,6 +493,7 @@ public final class MechanoQuantPipeline {
                         false);
 
                 final Runnable continueRun = new Runnable() {
+                    /** Accept the selected threshold and unblock segmentation. */
                     @Override
                     public void run() {
                         if (completed.compareAndSet(false, true)) {
@@ -476,6 +505,7 @@ public final class MechanoQuantPipeline {
                 };
 
                 final Runnable abortRun = new Runnable() {
+                    /** Abort segmentation and release the waiting caller. */
                     @Override
                     public void run() {
                         if (completed.compareAndSet(false, true)) {
@@ -492,6 +522,7 @@ public final class MechanoQuantPipeline {
                 abortButton.addActionListener(e -> abortRun.run());
                 dialog.add(buttonPanel(continueButton, abortButton), BorderLayout.SOUTH);
                 dialog.addWindowListener(new WindowAdapter() {
+                    /** Treat closing the threshold dialog as an abort. */
                     @Override
                     public void windowClosing(WindowEvent e) {
                         continueRun.run();
@@ -514,6 +545,7 @@ public final class MechanoQuantPipeline {
         return shouldContinue.get().booleanValue();
     }
 
+    /** Build a message dialog for the interactive threshold workflow. */
     private static JDialog createCenteredDialog(String title, String message, boolean alwaysOnTop) {
         final Frame owner = IJ.getInstance();
         final JDialog dialog = new JDialog(owner, title, false);
@@ -531,6 +563,7 @@ public final class MechanoQuantPipeline {
         return dialog;
     }
 
+    /** Place the threshold workflow dialog at the center of its screen. */
     private static void centerOnScreen(JDialog dialog) {
         final Rectangle bounds = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
         final int x = bounds.x + Math.max(0, (bounds.width - dialog.getWidth()) / 2);
@@ -538,6 +571,7 @@ public final class MechanoQuantPipeline {
         dialog.setLocation(x, y);
     }
 
+    /** Lay out controls for a threshold workflow dialog. */
     private static JPanel buttonPanel(JButton... buttons) {
         final JPanel panel = new JPanel();
         for (JButton button : buttons) {
@@ -546,6 +580,10 @@ public final class MechanoQuantPipeline {
         return panel;
     }
 
+    /**
+     * Identify accepted mask components and measure their ROIs against the original intensity
+     * pixels.
+     */
     private static AnalysisResult analyzeParticlesAndMeasureOnOriginal(
             ImagePlus binaryMask,
             ImagePlus original,
@@ -595,6 +633,7 @@ public final class MechanoQuantPipeline {
         return new AnalysisResult(rm, rt);
     }
 
+    /** Add four-connected foreground components that meet the minimum area to the ROI manager. */
     private static void addFourConnectedMaskRois(ImagePlus binaryMask, RoiManager roiManager, int minArea) {
         if (binaryMask == null || roiManager == null) {
             return;
@@ -618,6 +657,10 @@ public final class MechanoQuantPipeline {
         }
     }
 
+    /**
+     * Trace one connected component as an ImageJ ROI, with a bounds fallback for a degenerate
+     * contour.
+     */
     private static Roi componentToRoi(ConnectedComponents.Component component, int width, int height) {
         if (component == null || component.pixels == null || component.pixels.length == 0) {
             return null;
@@ -641,6 +684,7 @@ public final class MechanoQuantPipeline {
         return new PolygonRoi(new Polygon(wand.xpoints, wand.ypoints, wand.npoints), Roi.TRACED_ROI);
     }
 
+    /** Keep only ROIs whose bounds remain inside the image frame. */
     private static void filterBorderTouchingRois(RoiManager roiManager, int width, int height) {
         if (roiManager == null || width <= 0 || height <= 0) {
             return;
@@ -665,6 +709,7 @@ public final class MechanoQuantPipeline {
         }
     }
 
+    /** Check the ROI bounds for contact with any of the four image edges. */
     private static boolean touchesImageBorder(Roi roi, int width, int height) {
         if (roi == null) {
             return false;
@@ -676,11 +721,13 @@ public final class MechanoQuantPipeline {
                 || bounds.y + bounds.height >= height;
     }
 
+    /** Rasterize accepted ROIs as one-based labels and apply the requested display LUT. */
     private static ImagePlus buildLabelsFromRois(RoiManager rm, int w, int h) {
         Roi[] rois = (rm == null) ? new Roi[0] : rm.getRoisAsArray();
         return buildLabelsFromRoisArray(rois, w, h);
     }
 
+    /** Assign a one-based label to each ROI interior and leave background at zero. */
     private static ImagePlus buildLabelsFromRoisArray(Roi[] rois, int w, int h) {
         ImagePlus labels = IJ.createImage("Labels", "16-bit black", w, h, 1);
         ImageProcessor ip = labels.getProcessor();
@@ -698,6 +745,7 @@ public final class MechanoQuantPipeline {
         return labels;
     }
 
+    /** Make a colored label overlay from copies of the image and label raster. */
     public static ImagePlus createLabelOverlay(ImagePlus imp, ImagePlus labelsOut, String labelsLut) {
         if (imp == null || labelsOut == null) return null;
         ImagePlus base = imp.duplicate();
@@ -712,11 +760,13 @@ public final class MechanoQuantPipeline {
         return blended;
     }
 
+    /** Set the display lookup table on a label raster. */
     private static void applyLabelsLut(ImagePlus labels, String labelsLut) {
         String lut = (labelsLut == null || labelsLut.trim().isEmpty()) ? "Rainbow RGB" : labelsLut.trim();
         IJ.run(labels, lut, "");
     }
 
+    /** Blend image and label display values into an RGB preview. */
     private static ImagePlus alphaBlendRgb(ImagePlus base, ImagePlus overlay, ImagePlus zeroMaskSource, float alpha, boolean transparentZeroOverlay) {
         if (alpha < 0f || alpha > 1f) {
             throw new IllegalArgumentException("alpha must be in [0,1]");
@@ -788,6 +838,7 @@ public final class MechanoQuantPipeline {
         return new ImagePlus("LabelsOverlay", new ColorProcessor(w, h, out));
     }
 
+    /** Show an independent copy of an intermediate image when step display is enabled. */
     private static void showStepSnapshot(ImagePlus img, String title, boolean show) {
         if (!show || img == null) return;
         ImagePlus snap = img.duplicate();
@@ -795,21 +846,25 @@ public final class MechanoQuantPipeline {
         snap.show();
     }
 
+    /** Close the temporary image when it owns a visible window. */
     private static void closeIfVisible(ImagePlus imp) {
         if (imp != null && imp.getWindow() != null) {
             closeImageSafely(imp);
         }
     }
 
+    /** Release a temporary image even when no window is visible. */
     private static void closeAlways(ImagePlus imp) {
         if (imp == null) return;
         closeImageSafely(imp); // safe whether visible or not
     }
 
+    /** Close a temporary ImageJ image on the appropriate thread. */
     private static void closeImageSafely(final ImagePlus imp) {
         if (imp == null) return;
         if (imp.getWindow() != null && !SwingUtilities.isEventDispatchThread()) {
             SwingUtilities.invokeLater(new Runnable() {
+                /** Close the visible scratch image on the Swing event thread. */
                 @Override
                 public void run() {
                     imp.changes = false;
@@ -826,12 +881,14 @@ public final class MechanoQuantPipeline {
         final RoiManager roiManager;
         final ResultsTable resultsTable;
 
+        /** Keep the accepted ROI manager and original-image measurements together. */
         private AnalysisResult(RoiManager roiManager, ResultsTable resultsTable) {
             this.roiManager = roiManager;
             this.resultsTable = resultsTable;
         }
     }
 
+    /** Combine closed interiors with edge-open repair candidates from the thresholded edge mask. */
     public static ImagePlus fillEdgeOpenHolesHybrid(ImagePlus edgeMask) {
         if (edgeMask == null) return null;
 
@@ -876,6 +933,7 @@ public final class MechanoQuantPipeline {
         return out;
     }
 
+    /** Remove connected binary components that meet the border-contact criterion. */
     private static ImagePlus removeBorderComponents(ImagePlus binary, int minBorderCount) {
         final int w = binary.getWidth();
         final int h = binary.getHeight();
@@ -889,6 +947,7 @@ public final class MechanoQuantPipeline {
         final byte[] pix = (byte[]) ip.getPixels();
 
         ConnectedComponents.forEachForegroundComponent(pix, w, h, false, new ConnectedComponents.ComponentHandler() {
+            /** Clear a foreground component when enough distinct image edges touch it. */
             @Override public void handle(ConnectedComponents.ComponentView c) {
                 if (c.stats().borderCount() >= minBorderCount) {
                     c.clear(); // clears in-place on pix

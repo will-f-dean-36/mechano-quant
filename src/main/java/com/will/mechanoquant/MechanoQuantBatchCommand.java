@@ -30,6 +30,11 @@ import org.scijava.plugin.Parameter;
 import org.scijava.plugin.Plugin;
 
 @SuppressWarnings({"unused", "FieldMayBeFinal", "CanBeFinal", "FieldCanBeLocal"})
+/**
+ * Run the original batch segmentation and measurement workflow. Resolve ordered inputs with the
+ * batch package, reuse the Classical segmentation pipeline, and coordinate optional threshold and
+ * ROI stops before exporting.
+ */
 @Plugin(type = Command.class, name = "MechanoQuant Batch")
 public class MechanoQuantBatchCommand implements Command {
     private static final String[] YES_NO = {"No", "Yes"};
@@ -140,6 +145,10 @@ public class MechanoQuantBatchCommand implements Command {
     private final Map<String, ThresholdConfig> thresholdConfigCache =
             new HashMap<String, ThresholdConfig>();
 
+    /**
+     * Read batch options and run the configured segmentation, review, measurement, and export
+     * workflow.
+     */
     @Override
     public void run() {
         final BatchSegmentationDialog.Result options = BatchSegmentationDialog.showDialog(new BatchSegmentationDialog.Result(
@@ -509,6 +518,7 @@ public class MechanoQuantBatchCommand implements Command {
         }
     }
 
+    /** Expand measurement channel selections after inspecting their source metadata. */
     private static List<PairedUnit> normalizeMeasurementChannels(
             List<PairedUnit> pairs,
             InputMode mode,
@@ -543,6 +553,10 @@ public class MechanoQuantBatchCommand implements Command {
         return out;
     }
 
+    /**
+     * Check that each segmentation source can be opened and spatially aligns with its measurement
+     * source.
+     */
     private static void validatePairsOrThrow(List<PairedUnit> pairs, BioFormatsPlaneReader reader) throws Exception {
         // Batch work is easier to reason about if we fail fast before any output files
         // are written, so pair compatibility is checked up front.
@@ -577,6 +591,7 @@ public class MechanoQuantBatchCommand implements Command {
         }
     }
 
+    /** Apply ROI measurements to the supplied image and return results in ROI order. */
     static ResultsTable measureRoisOnImage(Roi[] rois, ImagePlus image, int measurements) {
         final ResultsTable rt = new ResultsTable();
         if (image == null) {
@@ -598,6 +613,7 @@ public class MechanoQuantBatchCommand implements Command {
         return rt;
     }
 
+    /** Derive an export basename for the current segmentation and measurement pair. */
     private String buildPairBaseName(PairedUnit pair, int pairIndex0) {
         final SegUnit seg = pair.getSegUnit();
         final MeasUnit meas = pair.getMeasUnit();
@@ -613,6 +629,7 @@ public class MechanoQuantBatchCommand implements Command {
         return "pair" + (pairIndex0 + 1) + "_" + segBase + "_" + segSeries + "__" + measBase + "_" + measSeries;
     }
 
+    /** Copy dialog choices into the batch runner's configuration. */
     private void applyOptions(BatchSegmentationDialog.Result options) {
         inputMode = indexToInputModeName(options.inputModeIndex);
         sameFileSegChannelIndex1Based = options.sameFileSegChannelIndex1Based;
@@ -649,6 +666,7 @@ public class MechanoQuantBatchCommand implements Command {
         saveParameters = options.saveParameters;
     }
 
+    /** Translate the persisted input mode name to its dialog choice index. */
     private static int inputModeToIndex(String modeName) {
         if (modeName == null) {
             return 0;
@@ -668,6 +686,7 @@ public class MechanoQuantBatchCommand implements Command {
         return 0;
     }
 
+    /** Translate a dialog choice to the persisted input mode name. */
     private static String indexToInputModeName(int index) {
         switch (index) {
             case 1:
@@ -684,6 +703,7 @@ public class MechanoQuantBatchCommand implements Command {
         }
     }
 
+    /** Copy a selected file list before storing it in batch state. */
     private static File[] cloneFiles(File[] files) {
         if (files == null || files.length == 0) {
             return null;
@@ -693,6 +713,7 @@ public class MechanoQuantBatchCommand implements Command {
         return cloned;
     }
 
+    /** Combine the enabled measurements into ImageJ Analyzer flags. */
     private int buildMeasurementFlags() {
         int meas = 0;
         if (measureArea) meas |= ij.measure.Measurements.AREA;
@@ -708,15 +729,18 @@ public class MechanoQuantBatchCommand implements Command {
         return meas;
     }
 
+    /** Save an image to the requested output file. */
     private static void saveImage(ImagePlus imp, File out) {
         if (imp == null || out == null) return;
         MechanoQuantIO.saveImage(imp, out);
     }
 
+    /** Serialize a set of ImageJ ROIs to the output archive. */
     private static void saveRois(Roi[] rois, File out) {
         MechanoQuantIO.saveRois(rois, out);
     }
 
+    /** Write per-field segmentation settings for auditing the run. */
     private static void saveParameterRows(List<SegmentationParameterRow> rows, File out) throws Exception {
         final PrintWriter writer = new PrintWriter(out, "UTF-8");
         try {
@@ -729,11 +753,13 @@ public class MechanoQuantBatchCommand implements Command {
         }
     }
 
+    /** Close a temporary image used by the batch. */
     private static void closeImage(ImagePlus imp) {
         if (imp == null) return;
         if (imp.getWindow() != null && !SwingUtilities.isEventDispatchThread()) {
             final ImagePlus visibleImp = imp;
             SwingUtilities.invokeLater(new Runnable() {
+                /** Close the visible temporary image on the Swing event thread. */
                 @Override
                 public void run() {
                     visibleImp.changes = false;
@@ -746,6 +772,7 @@ public class MechanoQuantBatchCommand implements Command {
         imp.close();
     }
 
+    /** Decide whether this field needs an interactive threshold stop. */
     private boolean shouldStopForThreshold(String segKey, boolean thresholdStopDisabled) {
         if (thresholdStopDisabled) {
             return false;
@@ -758,14 +785,17 @@ public class MechanoQuantBatchCommand implements Command {
         return false;
     }
 
+    /** Check whether threshold review is limited to unique segmentation units. */
     private boolean isThresholdStopUnique() {
         return THRESHOLD_STOP_UNIQUE.equals(thresholdStopMode);
     }
 
+    /** Check whether the selected stop policy includes interactive ROI review. */
     private boolean isRoiReviewEnabled() {
         return ROI_REVIEW_ONCE.equals(roiReviewMode);
     }
 
+    /** Reuse a threshold for a repeat field or pause for interactive selection when requested. */
     private ThresholdSelection chooseThresholdConfig(
             BatchStopController stopController,
             ImagePlus segImp,
@@ -815,6 +845,7 @@ public class MechanoQuantBatchCommand implements Command {
         }
     }
 
+    /** Resolve the field mask and ROI review outcome for the current batch item. */
     private CachedSegmentationResult resolveSegmentationResult(
             BatchStopController stopController,
             String segKey,
@@ -849,6 +880,7 @@ public class MechanoQuantBatchCommand implements Command {
         return CachedSegmentationResult.continueWith(reviewed.getRois());
     }
 
+    /** Write the configured segmentation files using the final reviewed ROIs. */
     private void saveSegmentationOutputs(ImagePlus segImp, String segBase, Roi[] finalRois) {
         if ((!saveMask && !saveLabels && !saveLabelOverlay && !saveRois) || segImp == null) {
             return;
@@ -886,34 +918,40 @@ public class MechanoQuantBatchCommand implements Command {
         }
     }
 
+    /** Identify the source file, series, and channel for segmentation reuse. */
     private static String buildSegUnitKey(SegUnit seg) {
         return seg.getSource().getAbsolutePath()
                 + "|s=" + seg.getSeriesIndex()
                 + "|c=" + seg.getSegChannelIndex();
     }
 
+    /** Create a basename for exports belonging to one segmentation unit. */
     private static String buildSegmentationBaseName(SegUnit seg) {
         return MechanoQuantIO.stripExtension(seg.getSource().getName())
                 + "_S" + (seg.getSeriesIndex() + 1)
                 + "_C" + (seg.getSegChannelIndex() + 1);
     }
 
+    /** Format the threshold stop title with the field position. */
     private static String buildThresholdTitle(int pairIndex1, int totalPairs, SegUnit seg) {
         return "Threshold Selection (RICM " + pairIndex1 + "/" + totalPairs + "): "
                 + seg.getSource().getName() + " [series " + (seg.getSeriesIndex() + 1) + "]";
     }
 
+    /** Label the gradient image associated with an interactive threshold stop. */
     private static String buildThresholdImageTitle(int pairIndex1, int totalPairs, SegUnit seg) {
         return "Threshold Preview (RICM " + pairIndex1 + "/" + totalPairs + "): "
                 + seg.getSource().getName() + " [S" + (seg.getSeriesIndex() + 1)
                 + ", C" + (seg.getSegChannelIndex() + 1) + "]";
     }
 
+    /** Label the ROI review window with the current field position. */
     private static String buildRoiReviewTitle(int pairIndex1, int totalPairs, SegUnit seg) {
         return "ROI Review (RICM " + pairIndex1 + "/" + totalPairs + "): "
                 + seg.getSource().getName() + " [series " + (seg.getSeriesIndex() + 1) + "]";
     }
 
+    /** Copy ROIs before reusing them in another review or measurement operation. */
     private static Roi[] cloneRois(Roi[] rois) {
         if (rois == null || rois.length == 0) {
             return new Roi[0];
@@ -925,56 +963,69 @@ public class MechanoQuantBatchCommand implements Command {
         return cloned;
     }
 
+    /** Store the accepted ROIs or the review action that interrupted segmentation. */
     private static final class CachedSegmentationResult {
         private final BatchStopController.RoiReviewAction action;
         private final Roi[] rois;
 
+        /** Snapshot the review action and clone its ROI payload. */
         private CachedSegmentationResult(BatchStopController.RoiReviewAction action, Roi[] rois) {
             this.action = action;
             this.rois = cloneRois(rois);
         }
 
+        /** Construct a continue decision with the accepted processing state. */
         private static CachedSegmentationResult continueWith(Roi[] rois) {
             return new CachedSegmentationResult(BatchStopController.RoiReviewAction.CONTINUE, rois);
         }
 
+        /** Keep the accepted ROIs and suppress subsequent review stops. */
         private static CachedSegmentationResult continueToEnd(Roi[] rois) {
             return new CachedSegmentationResult(BatchStopController.RoiReviewAction.CONTINUE_TO_END, rois);
         }
 
+        /** Construct a decision to skip the current field. */
         private static CachedSegmentationResult skip() {
             return new CachedSegmentationResult(BatchStopController.RoiReviewAction.SKIP, null);
         }
 
+        /** Construct a decision to stop the batch. */
         private static CachedSegmentationResult abort() {
             return new CachedSegmentationResult(BatchStopController.RoiReviewAction.ABORT, null);
         }
 
+        /** Request another threshold review for this field. */
         private static CachedSegmentationResult redoThreshold() {
             return new CachedSegmentationResult(BatchStopController.RoiReviewAction.REDO_THRESHOLD, null);
         }
 
+        /** Check whether the current field should be skipped. */
         private boolean isSkip() {
             return action == BatchStopController.RoiReviewAction.SKIP;
         }
 
+        /** Check whether the batch should stop. */
         private boolean isAbort() {
             return action == BatchStopController.RoiReviewAction.ABORT;
         }
 
+        /** Check whether to return to the threshold stop. */
         private boolean isRedoThreshold() {
             return action == BatchStopController.RoiReviewAction.REDO_THRESHOLD;
         }
 
+        /** Check whether the user chose to finish without further review stops. */
         private boolean isContinueToEnd() {
             return action == BatchStopController.RoiReviewAction.CONTINUE_TO_END;
         }
 
+        /** Return copies of the cached ROI geometry. */
         private Roi[] getRois() {
             return cloneRois(rois);
         }
     }
 
+    /** Hold the threshold decision and any prepared gradient for the next pipeline step. */
     private static final class ThresholdSelection {
         private final BatchStopController.RoiReviewAction action;
         private final ThresholdConfig config;
@@ -982,6 +1033,7 @@ public class MechanoQuantBatchCommand implements Command {
         private final boolean continueToEnd;
         private final ImagePlus preparedWork;
 
+        /** Save the threshold action, options, and optional prepared gradient. */
         private ThresholdSelection(
                 BatchStopController.RoiReviewAction action,
                 ThresholdConfig config,
@@ -995,6 +1047,7 @@ public class MechanoQuantBatchCommand implements Command {
             this.preparedWork = preparedWork;
         }
 
+        /** Construct a continue decision with the accepted processing state. */
         private static ThresholdSelection continueWith(
                 ThresholdConfig config,
                 boolean rememberThreshold,
@@ -1008,6 +1061,7 @@ public class MechanoQuantBatchCommand implements Command {
                     preparedWork);
         }
 
+        /** Convert the dialog decision to a threshold selection. */
         private static ThresholdSelection from(BatchStopController.ThresholdSelectionResult result) {
             return new ThresholdSelection(
                     result.getAction(),
@@ -1017,31 +1071,38 @@ public class MechanoQuantBatchCommand implements Command {
                     null);
         }
 
+        /** Check whether the current field should be skipped. */
         private boolean isSkip() {
             return action == BatchStopController.RoiReviewAction.SKIP;
         }
 
+        /** Check whether the batch should stop. */
         private boolean isAbort() {
             return action == BatchStopController.RoiReviewAction.ABORT;
         }
 
+        /** Check whether the user chose to finish without further review stops. */
         private boolean isContinueToEnd() {
             return continueToEnd;
         }
 
+        /** Return the threshold selected for segmentation. */
         private ThresholdConfig getConfig() {
             return config;
         }
 
+        /** Report whether this threshold should be reused on subsequent fields. */
         private boolean shouldRememberThreshold() {
             return rememberThreshold;
         }
 
+        /** Return the prepared gradient when it can be reused. */
         private ImagePlus getPreparedWork() {
             return preparedWork;
         }
     }
 
+    /** Capture the per-field segmentation settings written to the parameter table. */
     private static final class SegmentationParameterRow {
         private final String sourcePath;
         private final String sourceFile;
@@ -1058,6 +1119,10 @@ public class MechanoQuantBatchCommand implements Command {
         private final String roiReviewAction;
         private final int acceptedRoiCount;
 
+        /**
+         * Store one field's source identifiers, threshold settings, and accepted ROI count for CSV
+         * export.
+         */
         private SegmentationParameterRow(
                 String sourcePath,
                 String sourceFile,
@@ -1089,6 +1154,7 @@ public class MechanoQuantBatchCommand implements Command {
             this.acceptedRoiCount = acceptedRoiCount;
         }
 
+        /** Capture the source identifiers and settings for the parameter report. */
         private static SegmentationParameterRow from(
                 SegUnit seg,
                 ThresholdConfig thresholdConfig,
@@ -1115,6 +1181,7 @@ public class MechanoQuantBatchCommand implements Command {
                     acceptedRoiCount);
         }
 
+        /** Serialize the parameter snapshot in the export table's column order. */
         private String toCsv() {
             return csv(sourcePath) + ","
                     + csv(sourceFile) + ","
@@ -1132,6 +1199,7 @@ public class MechanoQuantBatchCommand implements Command {
                     + acceptedRoiCount;
         }
 
+        /** Quote and escape a single CSV value. */
         private static String csv(String value) {
             final String safe = value != null ? value : "";
             return "\"" + safe.replace("\"", "\"\"") + "\"";

@@ -3,10 +3,12 @@ package com.will.mechanoquant.batch;
 import java.util.ArrayList;
 import java.util.List;
 
+/** Enumerate the channel and timepoint combinations to measure for a paired image series. */
 public final class MeasurementPlan {
 
     private MeasurementPlan() {}
 
+    /** Expand the selected channels over the requested timepoints in measurement order. */
     public static List<FrameSpec> planFrames(MeasUnit measUnit, SeriesMetadata metadata) {
         final int[] channels = measUnit.getMeasChannelIndices();
         if (channels == null || channels.length == 0) {

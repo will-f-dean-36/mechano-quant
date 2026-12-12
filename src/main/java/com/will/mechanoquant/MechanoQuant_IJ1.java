@@ -8,8 +8,10 @@ import net.imagej.legacy.IJ1Helper;
 import org.scijava.Context;
 import org.scijava.command.CommandService;
 
+/** Provide an ImageJ 1 plugin entry point for the original single-image command. */
 public class MechanoQuant_IJ1 implements PlugIn {
 
+    /** Forward the ImageJ invocation to the single-image command. */
     @Override
     public void run(String arg) {
 

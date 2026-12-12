@@ -6,8 +6,10 @@ import net.imagej.legacy.IJ1Helper;
 import org.scijava.Context;
 import org.scijava.command.CommandService;
 
+/** Provide an ImageJ 1 plugin entry point for the original batch command. */
 public class MechanoQuantBatch_IJ1 implements PlugIn {
 
+    /** Forward the ImageJ invocation to the batch command. */
     @Override
     public void run(String arg) {
         IJ.log("[MechanoQuant IJ1 Batch] Starting...");

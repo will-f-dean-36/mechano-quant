@@ -4,6 +4,10 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * Convert a batch input layout into ordered segmentation and measurement pairs. Use the supplied
+ * metadata reader to expand containers and validate their channels.
+ */
 public final class InputResolver {
 
     // The resolver is intentionally decoupled from Bio-Formats. It only needs enough
@@ -15,6 +19,7 @@ public final class InputResolver {
 
     private InputResolver() {}
 
+    /** Dispatch the requested layout and return the ordered input pairs. */
     public static List<PairedUnit> resolve(
             InputMode mode,
             File ricmContainerFile,
@@ -47,6 +52,7 @@ public final class InputResolver {
         }
     }
 
+    /** Build one segmentation unit for each RICM file. */
     private static List<PairedUnit> resolveRicmFileList(File[] ricmFiles, boolean allTimepoints) throws Exception {
         final File[] ricm = cleanFiles(ricmFiles);
         if (ricm.length == 0) {
@@ -63,6 +69,7 @@ public final class InputResolver {
         return out;
     }
 
+    /** Build one segmentation unit for each series in a RICM container. */
     private static List<PairedUnit> resolveRicmContainerSeries(
             File ricmContainerFile,
             boolean allTimepoints,
@@ -79,6 +86,7 @@ public final class InputResolver {
         return out;
     }
 
+    /** Pair ordered files from the segmentation and measurement selections. */
     private static List<PairedUnit> resolveMode1(
             File ricmContainerFile,
             File fluorContainerFile,
@@ -109,6 +117,7 @@ public final class InputResolver {
         return out;
     }
 
+    /** Pair segmentation and measurement containers by series index. */
     private static List<PairedUnit> resolveMode2(
             File[] ricmFiles,
             File[] fluorFiles,
@@ -140,6 +149,7 @@ public final class InputResolver {
         return out;
     }
 
+    /** Select the segmentation channel and other measurement channels in the shared container. */
     private static List<PairedUnit> resolveMode3(
             File[] combinedFiles,
             int sameFileSegChannelIndex1Based,
@@ -185,6 +195,7 @@ public final class InputResolver {
         return out;
     }
 
+    /** Validate an input file before attempting resolution. */
     private static void requireFile(File file, String name) {
         if (file == null) {
             throw new IllegalArgumentException(name + " is required.");
@@ -194,6 +205,7 @@ public final class InputResolver {
         }
     }
 
+    /** Normalize the selected list before pairing. */
     private static File[] cleanFiles(File[] files) {
         if (files == null || files.length == 0) {
             return new File[0];
@@ -205,6 +217,10 @@ public final class InputResolver {
         return out.toArray(new File[0]);
     }
 
+    /**
+     * Generate measurement channel indices in the permitted range except the segmentation
+     * channel.
+     */
     private static int[] channelsFromRangeExcluding(int sizeC, int startInclusive, int excluded) {
         // Build a compact primitive array because the rest of the batch model stores
         // channel indices as `int[]`, not boxed collections.

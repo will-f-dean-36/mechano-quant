@@ -17,6 +17,10 @@ import org.scijava.plugin.Parameter;
 import org.scijava.plugin.Plugin;
 
 @SuppressWarnings({"unused", "FieldMayBeFinal", "CanBeFinal", "FieldCanBeLocal"})
+/**
+ * Run the original single-image or stack workflow using the Classical pipeline and ImageJ
+ * measurement settings.
+ */
 @Plugin(type = Command.class, name = "MechanoQuant")
 public class MechanoQuantCommand implements Command {
 
@@ -58,6 +62,10 @@ public class MechanoQuantCommand implements Command {
     private boolean measureShape = true;
     private boolean measureIntDen = true;
 
+    /**
+     * Read the interactive parameters and apply the requested Classical workflow to the active
+     * image.
+     */
     @Override
     public void run() {
         if (imp == null) {
