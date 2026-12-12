@@ -21,12 +21,16 @@ final class ReviewField {
     int stackChannels = 1;
     int stackSlices = 1;
     int stackFrames = 1;
+    /** One-based plane for a measurement stack paired plane-for-plane with the RICM stack. */
+    int measurementStackPlane;
     final MeasUnit measurement;
     final List<String[]> history = new ArrayList<String[]>();
     byte[] mask;
     boolean hasMask;
     boolean dirty;
     ImagePlus gradient;
+    ij.process.FloatProcessor probabilityPlane;
+    double probabilityLow, probabilityHigh = 1;
     Settings settings = new Settings();
     Settings applied;
     Settings lastRun;
@@ -67,16 +71,21 @@ final class ReviewField {
         history.add(new String[] {Instant.now().toString(), action, details});
     }
 
-    /** Draft controls are copied before a background run starts. */
-    /** Hold the editable Classical parameters associated with one field. */
+    /** Store draft Classical and U-Net controls and snapshot them before a worker starts. */
     static final class Settings {
         EdgeDetector edge = EdgeDetector.SOBEL;
         String method = "Default";
         boolean bright = true;
         int area = 500;
+        boolean classicalAreaFilter = true;
         boolean watershed;
         boolean excludeBorder;
         Double cutoff;
+        boolean unet;
+        double probability = .5;
+        boolean areaFilter = true, gapRepair, fillPockets, frameRepair, notchRepair;
+        int unetArea = 500;
+        boolean unetWatershed, unetExcludeBorder;
 
         /** Take a settings snapshot that can be used by a background run or saved with a mask. */
         Settings copy() {
@@ -85,9 +94,20 @@ final class ReviewField {
             result.method = method;
             result.bright = bright;
             result.area = area;
+            result.classicalAreaFilter = classicalAreaFilter;
             result.watershed = watershed;
             result.excludeBorder = excludeBorder;
             result.cutoff = cutoff;
+            result.unet = unet;
+            result.probability = probability;
+            result.areaFilter = areaFilter;
+            result.gapRepair = gapRepair;
+            result.fillPockets = fillPockets;
+            result.frameRepair = frameRepair;
+            result.notchRepair = notchRepair;
+            result.unetArea = unetArea;
+            result.unetWatershed = unetWatershed;
+            result.unetExcludeBorder = unetExcludeBorder;
             return result;
         }
 
@@ -100,8 +120,12 @@ final class ReviewField {
         /** Provide a compact parameter summary for comparison and history. */
         @Override
         public String toString() {
+            if (unet) return "probability " + probability + " / minimum area " + (areaFilter ? unetArea : "off")
+                    + " / gap repair " + gapRepair + " / pocket fill " + fillPockets
+                    + " / frame repair " + frameRepair + " / notch repair " + notchRepair
+                    + " / watershed " + unetWatershed + " / exclude border " + unetExcludeBorder;
             return edge + " / " + (cutoff == null ? method : "cutoff " + cutoff)
-                    + " / " + (bright ? "bright" : "dark") + " / area " + area
+                    + " / " + (bright ? "bright" : "dark") + " / area " + (classicalAreaFilter ? area : "off")
                     + " / watershed " + watershed + " / exclude border " + excludeBorder;
         }
     }
