@@ -42,7 +42,7 @@ import javax.imageio.ImageIO;
  */
 final class ReviewFiles {
     enum Layout {
-        FILES("File lists"), SERIES("Container series"), STACK("RICM stack"), CHANNELS("Combined files by channel");
+        FILES("File list"), SERIES("Series container"), STACK("Stack"), CHANNELS("Combined files by channel");
         final String label;
         /** Store the user-facing name of the selected input layout. */
         Layout(String label) { this.label = label; }
@@ -59,6 +59,9 @@ final class ReviewFiles {
      */
     static List<ReviewField> load(Layout layout, File[] ricm, File[] measurements, File[] masks,
             int channel, Consumer<String> progress) throws Exception {
+        if (layout == Layout.FILES) {
+            return loadFileRows(ricm, measurements, masks, progress);
+        }
         if (ricm.length == 0) throw new IllegalArgumentException("Choose RICM inputs.");
         if (layout == Layout.STACK) return loadStack(ricm, measurements, masks, progress);
         if (layout == Layout.SERIES && (ricm.length != 1 || measurements.length > 1)) {
@@ -75,7 +78,10 @@ final class ReviewFiles {
         List<PairedUnit> pairs = InputResolver.resolve(mode, ricm[0],
                 measurements.length == 0 ? null : measurements[0], ricm, measurements,
                 ricm, channel, true, reader);
-        requireMaskCount(masks, pairs.size(), false);
+        if (layout == Layout.SERIES && masks.length == 1) {
+            if (reader.getSeriesCount(masks[0]) != pairs.size())
+                throw new IllegalArgumentException("The mask container must have one series per RICM series.");
+        } else requireMaskCount(masks, pairs.size(), false);
         List<ReviewField> result = new ArrayList<ReviewField>();
         try {
             for (int i = 0; i < pairs.size(); i++) {
@@ -96,8 +102,48 @@ final class ReviewFiles {
                         throw new IllegalArgumentException("Measurement dimensions differ for " + field.name());
                     }
                 }
-                if (masks.length != 0) importSingleMask(field, masks[i]);
+                if (layout == Layout.SERIES && masks.length == 1) {
+                    ImagePlus mask = reader.openPlane(masks[0], i, 0, 0);
+                    try { importMask(field, mask, 1, masks[0]); }
+                    finally { mask.close(); }
+                } else if (masks.length != 0) importSingleMask(field, masks[i]);
             }
+            return result;
+        } catch (Exception error) {
+            close(result);
+            throw error;
+        }
+    }
+
+    /** Resolve visible file-list rows, including optional gaps in either paired column. */
+    private static List<ReviewField> loadFileRows(File[] sources, File[] measurements, File[] masks,
+            Consumer<String> progress) throws Exception {
+        BioFormatsPlaneReader reader = new BioFormatsPlaneReader();
+        List<ReviewField> result = new ArrayList<>();
+        try {
+            for (int i = 0; i < Math.max(sources.length, Math.max(measurements.length, masks.length)); i++) {
+                File source = i < sources.length ? sources[i] : null;
+                File measurement = i < measurements.length ? measurements[i] : null;
+                File mask = i < masks.length ? masks[i] : null;
+                if (source == null) {
+                    if (measurement != null || mask != null)
+                        throw new IllegalArgumentException("Pair or remove files in row " + (i + 1) + " without a RICM image.");
+                    continue;
+                }
+                progress.accept("Opening " + source.getName());
+                ImagePlus image = reader.openPlane(source, 0, 0, 0);
+                ReviewField field = new ReviewField(image, source, 0, 0, 1,
+                        measurement == null ? null : new MeasUnit(measurement, 0, null, true));
+                result.add(field);
+                if (image.getBitDepth() == 24) throw new IllegalArgumentException("Choose a grayscale RICM plane: " + source.getName());
+                if (measurement != null) {
+                    SeriesMetadata size = reader.getSeriesMetadata(measurement, 0);
+                    if (size.getSizeX() != image.getWidth() || size.getSizeY() != image.getHeight())
+                        throw new IllegalArgumentException("Measurement dimensions differ for " + field.name());
+                }
+                if (mask != null) importSingleMask(field, mask);
+            }
+            if (result.isEmpty()) throw new IllegalArgumentException("Choose RICM inputs.");
             return result;
         } catch (Exception error) {
             close(result);
@@ -111,11 +157,18 @@ final class ReviewFiles {
         if (ricm.length != 1) throw new IllegalArgumentException("Choose one RICM stack.");
         ImagePlus stack = open(ricm[0]);
         ImagePlus saved = null;
+        ImagePlus measurementStack = null;
         List<ReviewField> result = new ArrayList<ReviewField>();
         try {
             int length = stack.getStackSize();
             requireMaskCount(masks, length, true);
-            if (measurements.length != 0 && measurements.length != length) {
+            if (measurements.length == 1) {
+                measurementStack = open(measurements[0]);
+                if (measurementStack.getStackSize() != length || measurementStack.getWidth() != stack.getWidth()
+                        || measurementStack.getHeight() != stack.getHeight()) {
+                    throw new IllegalArgumentException("The measurement stack must match the RICM stack dimensions and plane count.");
+                }
+            } else if (measurements.length != 0 && measurements.length != length) {
                 throw new IllegalArgumentException("Pair one measurement file per RICM stack slice.");
             }
             if (masks.length == 1) {
@@ -126,9 +179,10 @@ final class ReviewFiles {
                 progress.accept("Opening " + ricm[0].getName() + " · plane " + i + "/" + length);
                 ImagePlus source = new ImagePlus(stack.getTitle(), stack.getStack().getProcessor(i).duplicate());
                 source.setCalibration(stack.getCalibration().copy());
-                MeasUnit meas = measurements.length == 0 ? null : new MeasUnit(measurements[i - 1], 0, null, true);
+                MeasUnit meas = measurements.length == 0 ? null : new MeasUnit(measurements[measurementStack == null ? i - 1 : 0], 0, null, true);
                 ReviewField field = new ReviewField(source, ricm[0], 0, i, length, meas);
                 // Retain C/Z/T geometry so ROI positions map back to the original stack.
+                if (measurementStack != null) field.measurementStackPlane = i;
                 field.stackChannels = stack.getNChannels();
                 field.stackSlices = stack.getNSlices();
                 field.stackFrames = stack.getNFrames();
@@ -143,6 +197,7 @@ final class ReviewFiles {
         } finally {
             stack.close();
             if (saved != null) saved.close();
+            if (measurementStack != null) measurementStack.close();
         }
     }
 
@@ -198,12 +253,13 @@ final class ReviewFiles {
     /** Snapshot artifact choices and display tint for the background export task. */
     static final class ExportOptions {
         final boolean masks, rois, overlays, measurements, history;
+        final boolean perImage, perType, combined;
         final int color;
         final float opacity;
 
         /** Store the enabled artifacts and overlay appearance for one export. */
         ExportOptions(boolean masks, boolean rois, boolean overlays, boolean measurements, boolean history,
-                int color, float opacity) {
+                int color, float opacity, boolean perImage, boolean perType, boolean combined) {
             this.masks = masks;
             this.rois = rois;
             this.overlays = overlays;
@@ -211,44 +267,94 @@ final class ReviewFiles {
             this.history = history;
             this.color = color;
             this.opacity = opacity;
+            this.perImage = perImage;
+            this.perType = perType;
+            this.combined = combined;
         }
     }
 
     /**
-     * Group reviewed fields by source and write the requested masks, ROI sets, previews, and
-     * tables.
+     * Keep stack-level TIFF and ROI output together while writing overlay and CSV files per field.
+     * Route each artifact by the selected folder layout and stream measurement rows to both CSVs
+     * when the combined table is requested.
      */
     static Path export(Path parent, List<ReviewField> selected, ExportOptions options,
             Consumer<String> progress) throws Exception {
-        Path output = Files.createTempDirectory(parent, "MechanoQuant-");
-        // Group stack slices by source file and keep independent planes separate.
-        Map<Object, List<ReviewField>> groups = new LinkedHashMap<Object, List<ReviewField>>();
+        // Keep TIFF stacks and ROI sets indexed against their original source stack.
+        Map<Object, List<ReviewField>> groups = new LinkedHashMap<>();
         for (ReviewField field : selected) {
-            if (!field.hasMask) continue;
             Object key = field.slice > 0 ? field.input : field;
-            groups.computeIfAbsent(key, ignored -> new ArrayList<ReviewField>()).add(field);
+            groups.computeIfAbsent(key, ignored -> new ArrayList<>()).add(field);
         }
-        int index = 0;
-        for (List<ReviewField> group : groups.values()) {
-            ReviewField first = group.get(0);
-            String base = String.format(Locale.ROOT, "%04d_%s", ++index, MechanoQuantIO.stripExtension(first.input.getName()));
-            progress.accept("Saving " + first.name());
-            if (options.masks) saveMasks(group, output.resolve(base + "_mask.tif"));
-            if (options.rois) saveRois(group, output.resolve(base + "_rois.zip"));
-            if (options.overlays) for (ReviewField field : group) {
-                String suffix = first.slice > 0 ? String.format(Locale.ROOT, "_p%04d", field.slice) : "";
-                saveOverlay(field, options, output.resolve(base + suffix + "_overlay.png"));
+        boolean combine = options.measurements && options.combined
+                && selected.stream().anyMatch(field -> field.hasMask && field.measurement != null);
+        try (MeasurementReader reader = new MeasurementReader();
+                BufferedWriter combined = combine ? csv(outputPath(parent, parent, options,
+                        "measurements", "measurements_combined.csv"), MEASUREMENT_HEADINGS) : null) {
+            int index = 0;
+            for (List<ReviewField> group : groups.values()) {
+                ReviewField first = group.get(0);
+                String base = String.format(Locale.ROOT, "%04d_%s", ++index, MechanoQuantIO.stripExtension(first.input.getName()));
+                Path image = options.perImage ? parent.resolve(base) : parent;
+                progress.accept("Saving " + first.name());
+                List<ReviewField> masked = new ArrayList<>();
+                for (ReviewField field : group) if (field.hasMask) masked.add(field);
+                if (options.masks && !masked.isEmpty())
+                    saveMasks(masked, outputPath(parent, image, options, "masks", base + "_mask.tif"));
+                if (options.rois && !masked.isEmpty())
+                    saveRois(masked, outputPath(parent, image, options, "rois", base + "_rois.zip"));
+                for (ReviewField field : group) {
+                    String prefix = base + (field.slice > 0 ? String.format(Locale.ROOT, "_p%04d", field.slice) : "");
+                    if (options.overlays && field.hasMask)
+                        saveOverlay(field, options, outputPath(parent, image, options, "overlays", prefix + "_overlay.png"));
+                    if (options.measurements && field.hasMask && field.measurement != null) {
+                        Path path = outputPath(parent, image, options, "measurements", prefix + "_measurements.csv");
+                        try (BufferedWriter writer = csv(path, MEASUREMENT_HEADINGS)) {
+                            measurements(java.util.Collections.singletonList(field), reader, progress, values -> {
+                                row(writer, values);
+                                if (combined != null) row(combined, values);
+                            });
+                        }
+                    }
+                    if (options.history) {
+                        Path path = outputPath(parent, image, options, "history", prefix + "_history.csv");
+                        try (BufferedWriter writer = csv(path, "source", "series", "plane", "timestamp_utc", "action", "detail")) {
+                            for (String[] event : field.history) {
+                                row(writer, field.input.getName(), Integer.toString(field.series + 1), Integer.toString(field.slice),
+                                        event[0], event[1], event[2]);
+                            }
+                        }
+                    }
+                }
             }
         }
-        if (options.measurements) measure(selected, output.resolve("measurements.csv"), progress);
-        if (options.history) try (BufferedWriter writer = Files.newBufferedWriter(output.resolve("processing_history.csv"), StandardCharsets.UTF_8)) {
-            row(writer, "source", "series", "plane", "timestamp_utc", "action", "detail");
-            for (ReviewField field : selected) for (String[] event : field.history) {
-                row(writer, field.input.getName(), Integer.toString(field.series + 1), Integer.toString(field.slice),
-                        event[0], event[1], event[2]);
+        return parent;
+    }
+
+    /** Create the requested folder and reserve a new filename without overwriting earlier exports. */
+    private static Path outputPath(Path root, Path image, ExportOptions options, String type, String name) throws IOException {
+        Path directory = !options.perImage && options.perType ? root.resolve(type) : image;
+        Files.createDirectories(directory);
+        Path candidate = directory.resolve(name);
+        int dot = name.lastIndexOf('.');
+        for (int suffix = 2; ; suffix++) {
+            try { return Files.createFile(candidate); }
+            catch (java.nio.file.FileAlreadyExistsException exists) {
+                candidate = directory.resolve(name.substring(0, dot) + "_" + suffix + name.substring(dot));
             }
         }
-        return output;
+    }
+
+    /** Open a reserved CSV path and write its header before streaming rows. */
+    private static BufferedWriter csv(Path path, String... headings) throws IOException {
+        BufferedWriter writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8);
+        try {
+            row(writer, headings);
+            return writer;
+        } catch (IOException error) {
+            writer.close();
+            throw error;
+        }
     }
 
     /** Save binary TIFFs, preserving slice indexing for a stack source. */
@@ -322,35 +428,61 @@ final class ReviewFiles {
     /** Collect preview rows using the same measurement path as CSV export. */
     static MeasurementPreview previewMeasurements(List<ReviewField> fields, Consumer<String> progress) throws Exception {
         MeasurementPreview preview = new MeasurementPreview();
-        measurements(fields, progress, values -> {
-            preview.count++;
-            if (preview.rows.size() < 200) preview.rows.add(values);
-        });
-        return preview;
-    }
-
-    /** Stream paired ROI measurements to a CSV file. */
-    private static void measure(List<ReviewField> fields, Path csv, Consumer<String> progress) throws Exception {
-        try (BufferedWriter writer = Files.newBufferedWriter(csv, StandardCharsets.UTF_8)) {
-            row(writer, MEASUREMENT_HEADINGS);
-            measurements(fields, progress, values -> row(writer, values));
+        try (MeasurementReader reader = new MeasurementReader()) {
+            measurements(fields, reader, progress, values -> {
+                preview.count++;
+                if (preview.rows.size() < 200) preview.rows.add(values);
+            });
         }
+        return preview;
     }
 
     private interface MeasurementRow { void accept(String[] values) throws IOException; }
 
+    /** Reuse input metadata and keep at most one paired stack open across output files. */
+    private static final class MeasurementReader implements AutoCloseable {
+        final BioFormatsPlaneReader planes = new BioFormatsPlaneReader();
+        private File current;
+        private ImagePlus stack;
+
+        /** Reuse the currently open measurement stack or replace it when the source changes. */
+        ImagePlus stack(File source) {
+            if (!source.equals(current)) {
+                close();
+                stack = open(source);
+                current = source;
+            }
+            return stack;
+        }
+
+        /** Release the measurement stack when preview or export completes. */
+        @Override public void close() {
+            if (stack != null) stack.close();
+            stack = null;
+            current = null;
+        }
+    }
+
     /** Preview and CSV export measure the same accepted ROIs against the same planes. */
-    private static void measurements(List<ReviewField> fields, Consumer<String> progress,
-            MeasurementRow emit) throws Exception {
-        BioFormatsPlaneReader reader = new BioFormatsPlaneReader();
+    private static void measurements(List<ReviewField> fields, MeasurementReader reader,
+            Consumer<String> progress, MeasurementRow emit) throws Exception {
         int flags = Measurements.AREA | Measurements.MEAN | Measurements.STD_DEV | Measurements.MIN_MAX | Measurements.INTEGRATED_DENSITY;
         for (ReviewField field : fields) {
             if (!field.hasMask || field.measurement == null) continue;
             MeasUnit meas = field.measurement;
-            SeriesMetadata metadata = reader.getSeriesMetadata(meas.getSource(), meas.getSeriesIndex());
             ReviewRegions regions = new ReviewRegions(field.mask, field.source.getWidth(), field.source.getHeight());
             Roi[] rois = new Roi[regions.regions.size()];
             for (int i = 0; i < rois.length; i++) rois[i] = regions.roi(i);
+            if (field.measurementStackPlane > 0) {
+                ImagePlus stack = reader.stack(meas.getSource());
+                progress.accept("Measuring " + field.name() + " · plane " + field.measurementStackPlane);
+                ImagePlus image = new ImagePlus(stack.getTitle(), stack.getStack().getProcessor(field.measurementStackPlane));
+                image.setCalibration(stack.getCalibration().copy());
+                int[] position = stack.convertIndexToPosition(field.measurementStackPlane);
+                emitMeasurements(field, meas, rois, flags, image, position[0], position[2], emit);
+                continue;
+            }
+            SeriesMetadata metadata = reader.planes.getSeriesMetadata(meas.getSource(), meas.getSeriesIndex());
             if (meas.getMeasChannelIndices() == null) {
                 int[] channels = new int[metadata.getSizeC()];
                 for (int i = 0; i < channels.length; i++) channels[i] = i;
@@ -359,22 +491,29 @@ final class ReviewFiles {
             for (FrameSpec frame : MeasurementPlan.planFrames(meas, metadata)) {
                 progress.accept("Measuring " + field.name() + " · channel " + (frame.getChannelIndex() + 1)
                         + " · timepoint " + (frame.getTimeIndex() + 1));
-                ImagePlus image = reader.openPlane(meas.getSource(), meas.getSeriesIndex(), frame.getChannelIndex(), frame.getTimeIndex());
+                ImagePlus image = reader.planes.openPlane(meas.getSource(), meas.getSeriesIndex(), frame.getChannelIndex(), frame.getTimeIndex());
                 try {
                     if (image.getWidth() != field.source.getWidth() || image.getHeight() != field.source.getHeight())
                         throw new IllegalArgumentException("Measurement size differs for " + field.name());
-                    ResultsTable table = MechanoQuantBatchCommand.measureRoisOnImage(rois, image, flags);
-                    for (int i = 0; i < table.size(); i++) {
-                        List<String> values = new ArrayList<String>();
-                        java.util.Collections.addAll(values, field.input.getName(), Integer.toString(field.series + 1),
-                                Integer.toString(field.slice), meas.getSource().getName(), Integer.toString(meas.getSeriesIndex() + 1),
-                                Integer.toString(frame.getChannelIndex() + 1), Integer.toString(frame.getTimeIndex() + 1), rois[i].getName());
-                        for (String heading : new String[] {"Area", "Mean", "StdDev", "Min", "Max", "IntDen", "RawIntDen"})
-                            values.add(table.columnExists(heading) ? Double.toString(table.getValue(heading, i)) : "");
-                        emit.accept(values.toArray(new String[0]));
-                    }
+                    emitMeasurements(field, meas, rois, flags, image, frame.getChannelIndex() + 1,
+                            frame.getTimeIndex() + 1, emit);
                 } finally { image.close(); }
             }
+        }
+    }
+
+    /** Measure one paired plane and serialize its ROI results. */
+    private static void emitMeasurements(ReviewField field, MeasUnit meas, Roi[] rois, int flags,
+            ImagePlus image, int channel, int timepoint, MeasurementRow emit) throws IOException {
+        ResultsTable table = MechanoQuantBatchCommand.measureRoisOnImage(rois, image, flags);
+        for (int i = 0; i < table.size(); i++) {
+            List<String> values = new ArrayList<String>();
+            java.util.Collections.addAll(values, field.input.getName(), Integer.toString(field.series + 1),
+                    Integer.toString(field.slice), meas.getSource().getName(), Integer.toString(meas.getSeriesIndex() + 1),
+                    Integer.toString(channel), Integer.toString(timepoint), rois[i].getName());
+            for (String heading : new String[] {"Area", "Mean", "StdDev", "Min", "Max", "IntDen", "RawIntDen"})
+                values.add(table.columnExists(heading) ? Double.toString(table.getValue(heading, i)) : "");
+            emit.accept(values.toArray(new String[0]));
         }
     }
 

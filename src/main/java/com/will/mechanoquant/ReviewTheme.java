@@ -21,9 +21,14 @@ final class ReviewTheme {
     static final Color ACCENT = new Color(0x7edecb);
     static final Color SELECTED = new Color(0x28453f);
     static final Color SELECTED_TEXT = new Color(0xd6fff5);
-    static final Color PENDING = new Color(0xff9c9c);
+    static final Color PENDING = new Color(0xff9b9b);
     static final Font FONT = new Font(System.getProperty("os.name", "").startsWith("Mac")
             ? "Helvetica Neue" : Font.SANS_SERIF, Font.PLAIN, 14);
+    private static final int TRACK_HEIGHT = 8;
+    private static final int THUMB_SIZE = 15;
+    private static final int THUMB_RADIUS = THUMB_SIZE / 2;
+    private static final Color TRACK = new Color(0x3b3b3b);
+    private static final Color TRACK_BORDER = new Color(0x838383);
     private static final Color BUTTON = new Color(0x252d39);
     private static final Color HOVER = new Color(0x313e4e);
     private static final String PENDING_KEY = "review.pending";
@@ -37,7 +42,6 @@ final class ReviewTheme {
         Boolean previous = (Boolean) component.getClientProperty(PENDING_KEY);
         if (Boolean.valueOf(pending).equals(previous)) return;
         component.putClientProperty(PENDING_KEY, pending);
-        if (component instanceof JSpinner) component.setBorder(BorderFactory.createLineBorder(pending ? PENDING : BORDER));
         component.repaint();
     }
 
@@ -46,9 +50,19 @@ final class ReviewTheme {
         component.putClientProperty(PRIMARY_KEY, true);
     }
 
-    /** Mark a label for section-heading typography. */
-    static void heading(JLabel label) {
-        label.putClientProperty("review.heading", true);
+    /** Mark text for section-heading typography. */
+    static void heading(JComponent component) {
+        component.putClientProperty("review.heading", true);
+    }
+
+    /** Use the web workflow's darker background on a panel or viewport. */
+    static void workflowSurface(JComponent component) {
+        component.putClientProperty("review.workflowSurface", true);
+    }
+
+    /** Mark the main heading on a workflow page. */
+    static void workflowTitle(JLabel label) {
+        label.putClientProperty("review.workflowTitle", true);
     }
 
     /** Mark a label for lower-emphasis text. */
@@ -64,7 +78,8 @@ final class ReviewTheme {
         if (component instanceof ReviewCanvas || component instanceof HistogramSurface) return;
         component.setFont(FONT);
         if (component instanceof JPanel || component instanceof JViewport || component instanceof JPopupMenu) {
-            component.setBackground(PANEL);
+            JComponent surface = (JComponent) component;
+            component.setBackground(Boolean.TRUE.equals(surface.getClientProperty("review.workflowSurface")) ? INPUT : PANEL);
             component.setForeground(TEXT);
         } else if (component instanceof JCheckBox) {
             JCheckBox box = (JCheckBox) component;
@@ -86,14 +101,16 @@ final class ReviewTheme {
             box.setDisabledSelectedIcon(icon);
             box.setOpaque(false);
             box.setForeground(TEXT);
-            box.setBorder(new EmptyBorder(3, 1, 3, 1));
+            box.setIconTextGap(6);
+            box.setBorder(new EmptyBorder(3, 2, 3, 1));
         } else if (component instanceof AbstractButton) {
             AbstractButton button = (AbstractButton) component;
+            if (Boolean.TRUE.equals(button.getClientProperty("review.heading"))) button.setFont(FONT.deriveFont(Font.BOLD));
             button.setUI(new ButtonSkin());
             button.setRolloverEnabled(true);
             button.setContentAreaFilled(false);
             button.setOpaque(false);
-            button.setBorder(new EmptyBorder(7, 10, 7, 10));
+            button.setBorder(new EmptyBorder(8, 9, 8, 9));
         } else if (component instanceof JTabbedPane) {
             JTabbedPane tabs = (JTabbedPane) component;
             tabs.setUI(new TabSkin());
@@ -105,21 +122,42 @@ final class ReviewTheme {
             // window. BasicComboPopup fits/flips it against the screen edges.
             combo.setLightWeightPopupEnabled(false);
             combo.setMaximumRowCount(Math.max(8, combo.getItemCount()));
+            // Render the popup from the list's selection state instead of Aqua's menu colors.
+            combo.setRenderer(new DefaultListCellRenderer() {
+                @Override public Component getListCellRendererComponent(JList<?> list, Object value,
+                        int index, boolean selected, boolean focused) {
+                    super.getListCellRendererComponent(list, value, index, selected, focused);
+                    setOpaque(index >= 0);
+                    setBackground(selected ? SELECTED : INPUT);
+                    setForeground(selected ? SELECTED_TEXT : TEXT);
+                    setBorder(new EmptyBorder(0, 7, 0, 7));
+                    return this;
+                }
+            });
             combo.setUI(new ComboSkin());
             combo.setBackground(INPUT);
             combo.setForeground(TEXT);
             combo.setBorder(new EmptyBorder(3, 7, 3, 3));
+            combo.setPreferredSize(new Dimension(combo.getPreferredSize().width, 29));
         } else if (component instanceof JSpinner) {
             JSpinner spinner = (JSpinner) component;
             spinner.setUI(new BasicSpinnerUI() {
+                /** Paint the rounded number field behind its transparent text editor. */
+                @Override public void paint(Graphics g, JComponent c) {
+                    boolean pending = Boolean.TRUE.equals(c.getClientProperty(PENDING_KEY));
+                    rounded(g, c, pending ? new Color(0x3a242c) : INPUT, pending ? PENDING : BORDER);
+                }
+
                 /** Suppress the spinner's decrease arrow in the compact field. */
                 @Override protected Component createNextButton() { return null; }
                 @Override protected Component createPreviousButton() { return null; }
             });
             spinner.setBackground(INPUT);
-            spinner.setBorder(BorderFactory.createLineBorder(BORDER));
+            spinner.setOpaque(false);
+            spinner.setBorder(new EmptyBorder(1, 1, 1, 1));
+            spinner.setPreferredSize(new Dimension(spinner.getPreferredSize().width, 29));
         } else if (component instanceof Hint) {
-            // The hint has a sidebar background and its own wrapping border.
+            component.setFont(FONT.deriveFont(13f));
         } else if (component instanceof JTextComponent) {
             JTextComponent input = (JTextComponent) component;
             input.setBackground(INPUT);
@@ -130,20 +168,24 @@ final class ReviewTheme {
             input.setDisabledTextColor(DISABLED);
             if (input.getParent() instanceof JSpinner.DefaultEditor) {
                 ((JFormattedTextField) input).setHorizontalAlignment(SwingConstants.LEFT);
-                input.setBorder(new EmptyBorder(4, 7, 4, 7));
+                input.setOpaque(false);
+                input.setBorder(new EmptyBorder(4, 4, 4, 4));
             } else input.setBorder(new CompoundBorder(BorderFactory.createLineBorder(BORDER),
                     new EmptyBorder(4, 7, 4, 7)));
         } else if (component instanceof JSlider) {
             JSlider slider = (JSlider) component;
             slider.setOpaque(false);
             slider.setUI(new SliderSkin(slider));
+            Dimension preferred = slider.getPreferredSize();
+            slider.setPreferredSize(new Dimension(preferred.width, 22));
+            slider.setMaximumSize(new Dimension(Integer.MAX_VALUE, 22));
         } else if (component instanceof JList) {
             JList<?> list = (JList<?>) component;
             list.setBackground(INPUT);
             list.setForeground(TEXT);
             list.setSelectionBackground(SELECTED);
             list.setSelectionForeground(SELECTED_TEXT);
-            list.setFixedCellHeight(23);
+            list.setFixedCellHeight(24);
         } else if (component instanceof JTable) {
             JTable table = (JTable) component;
             table.setBackground(INPUT);
@@ -176,7 +218,10 @@ final class ReviewTheme {
         } else if (component instanceof JLabel) {
             JLabel label = (JLabel) component;
             label.setForeground(Boolean.TRUE.equals(label.getClientProperty("review.muted")) ? MUTED : TEXT);
-            if (Boolean.TRUE.equals(label.getClientProperty("review.heading"))) label.setFont(FONT.deriveFont(Font.BOLD));
+            if (Boolean.TRUE.equals(label.getClientProperty("review.workflowTitle")))
+                label.setFont(FONT.deriveFont(Font.BOLD, 20f));
+            else if (Boolean.TRUE.equals(label.getClientProperty("review.heading")))
+                label.setFont(FONT.deriveFont(Font.BOLD));
         } else if (component instanceof JSeparator) {
             component.setForeground(BORDER);
             component.setBackground(LINE);
@@ -266,7 +311,7 @@ final class ReviewTheme {
             arrow.setBorder(null);
             arrow.setOpaque(false);
             arrow.setFocusable(false);
-            arrow.setPreferredSize(new Dimension(19, 20));
+            arrow.setPreferredSize(new Dimension(19, 23));
             return arrow;
         }
 
@@ -310,7 +355,7 @@ final class ReviewTheme {
                     list.setForeground(TEXT);
                     list.setSelectionBackground(SELECTED);
                     list.setSelectionForeground(SELECTED_TEXT);
-                    list.setFixedCellHeight(23);
+                    list.setFixedCellHeight(24);
                     list.setFont(FONT);
                 }
             };
@@ -320,25 +365,56 @@ final class ReviewTheme {
         }
     }
 
+    /** Use a private anti-aliased graphics context for rounded slider controls. */
+    private static Graphics2D sliderGraphics(Graphics graphics) {
+        Graphics2D g = (Graphics2D) graphics.create();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        return g;
+    }
+
+    /** Draw a bordered track with an accent fill clipped to its rounded interior. */
+    private static void paintRail(Graphics2D g, int x, int center, int width, int height,
+            int from, int to, Color active) {
+        if (width <= 2) return;
+        int top = center - height / 2;
+        g.setColor(TRACK_BORDER);
+        g.fillRoundRect(x, top, width, height, height, height);
+        java.awt.geom.RoundRectangle2D inner = new java.awt.geom.RoundRectangle2D.Double(
+                x + 1, top + 1, width - 2, height - 2, height - 2, height - 2);
+        g.setColor(TRACK);
+        g.fill(inner);
+        Graphics2D accent = (Graphics2D) g.create();
+        accent.clip(inner);
+        accent.setColor(active);
+        accent.fillRect(from, top, Math.max(0, to - from), height);
+        accent.dispose();
+    }
+
     private static final class SliderSkin extends BasicSliderUI {
         /** Attach the review slider delegate to this slider. */
         SliderSkin(JSlider slider) { super(slider); }
         /** Draw the slider rail from the native delegate's track geometry. */
-        @Override protected Dimension getThumbSize() { return new Dimension(13, 13); }
-        @Override public void paintTrack(Graphics g) {
-            int y = trackRect.y + trackRect.height / 2 - 2;
-            g.setColor(BORDER);
-            g.fillRoundRect(trackRect.x, y, trackRect.width, 4, 4, 4);
-            g.setColor(!slider.isEnabled() ? DISABLED : Boolean.TRUE.equals(slider.getClientProperty(PENDING_KEY)) ? PENDING : ACCENT);
-            g.fillRoundRect(trackRect.x, y, Math.max(0, thumbRect.x + thumbRect.width / 2 - trackRect.x), 4, 4, 4);
+        @Override protected Dimension getThumbSize() { return new Dimension(THUMB_SIZE, THUMB_SIZE); }
+        @Override public void paintTrack(Graphics graphics) {
+            Graphics2D g = sliderGraphics(graphics);
+            int center = trackRect.y + trackRect.height / 2;
+            int left = Math.max(0, trackRect.x - thumbRect.width / 2 + 1);
+            paintRail(g, left, center, slider.getWidth() - left * 2, TRACK_HEIGHT, left,
+                    thumbRect.x + thumbRect.width / 2, sliderColor());
+            g.dispose();
         }
-        /** Draw the review thumb in the current slider or scrollbar thumb bounds. */
+        /** Draw the round control at Chrome's slider-thumb size. */
         @Override public void paintThumb(Graphics graphics) {
-            Graphics2D g = (Graphics2D) graphics.create();
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g.setColor(!slider.isEnabled() ? DISABLED : Boolean.TRUE.equals(slider.getClientProperty(PENDING_KEY)) ? PENDING : ACCENT);
+            Graphics2D g = sliderGraphics(graphics);
+            g.setColor(sliderColor());
             g.fillOval(thumbRect.x, thumbRect.y, thumbRect.width, thumbRect.height);
             g.dispose();
+        }
+
+        /** Choose the rail fill and thumb color from the slider's current state. */
+        private Color sliderColor() {
+            return !slider.isEnabled() ? DISABLED
+                    : Boolean.TRUE.equals(slider.getClientProperty(PENDING_KEY)) ? PENDING : ACCENT;
         }
         /** Defer focus styling to the surface or thumb painting code. */
         @Override public void paintFocus(Graphics g) {
@@ -442,9 +518,9 @@ final class ReviewTheme {
         }
 
         /** Convert a normalized slider value into its horizontal screen position. */
-        private int xPosition(int value) { return 7 + value * Math.max(1, getWidth() - 14) / 1000; }
+        private int xPosition(int value) { return THUMB_RADIUS + value * Math.max(1, getWidth() - THUMB_SIZE) / 1000; }
         /** Convert a horizontal pointer position into a normalized slider value. */
-        private int valueAt(int x) { return (int) Math.round(1000.0 * (x - 7) / Math.max(1, getWidth() - 14)); }
+        private int valueAt(int x) { return (int) Math.round(1000.0 * (x - THUMB_RADIUS) / Math.max(1, getWidth() - THUMB_SIZE)); }
 
         /** Move the active thumb while respecting the other range limit. */
         private void moveTo(int value) {
@@ -457,16 +533,14 @@ final class ReviewTheme {
             Graphics2D g = (Graphics2D) graphics.create();
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             int y = getHeight() / 2, start = xPosition(low.getValue()), end = xPosition(high.getValue());
-            g.setColor(BORDER);
-            g.fillRoundRect(7, y - 2, Math.max(0, getWidth() - 14), 4, 4, 4);
+            paintRail(g, 1, y, Math.max(0, getWidth() - 2), TRACK_HEIGHT, start, end, ACCENT);
             g.setColor(ACCENT);
-            g.fillRoundRect(start, y - 2, end - start, 4, 4, 4);
-            g.fillOval(start - 6, y - 6, 12, 12);
-            g.fillOval(end - 6, y - 6, 12, 12);
+            g.fillOval(start - THUMB_RADIUS, y - THUMB_RADIUS, THUMB_SIZE, THUMB_SIZE);
+            g.fillOval(end - THUMB_RADIUS, y - THUMB_RADIUS, THUMB_SIZE, THUMB_SIZE);
             if (hasFocus()) {
                 int x = lowerActive ? start : end;
                 g.setColor(TEXT);
-                g.drawOval(x - 7, y - 7, 14, 14);
+                g.drawOval(x - THUMB_RADIUS, y - THUMB_RADIUS, THUMB_SIZE - 1, THUMB_SIZE - 1);
             }
             g.dispose();
         }
@@ -505,7 +579,7 @@ final class ReviewTheme {
             setLineWrap(true);
             setWrapStyleWord(true);
             setBorder(new CompoundBorder(BorderFactory.createMatteBorder(1, 0, 0, 0, LINE),
-                    new EmptyBorder(10, 14, 10, 14)));
+                    new EmptyBorder(10, 16, 10, 16)));
         }
         /** Report the component's preferred dimensions for the current layout. */
         @Override public Dimension getPreferredSize() {
@@ -523,7 +597,7 @@ final class ReviewTheme {
         /** Build a vertically stacked scrollable sidebar column. */
         Column() {
             setLayout(new BoxLayout(this, BoxLayout.Y_AXIS));
-            setBorder(new EmptyBorder(12, 14, 12, 14));
+            setBorder(new EmptyBorder(16, 16, 16, 16));
         }
         /** Align sidebar controls to the leading edge when they are added. */
         @Override protected void addImpl(Component child, Object constraints, int index) {

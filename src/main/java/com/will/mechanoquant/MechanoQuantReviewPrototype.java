@@ -16,7 +16,11 @@ import java.awt.event.KeyEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.io.File;
+import java.net.MalformedURLException;
+import java.net.URL;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -33,11 +37,45 @@ import java.util.function.Consumer;
  * The window owns the field list and schedules import, segmentation, and export.
  * ReviewCanvas owns rendering and hit testing. ReviewFiles adapts the existing
  * ImageJ pipeline and batch measurement types to the review field list.
+ * OnnxUnet is optional and processes original image samples when its model
+ * resource and runtime are installed.
  */
 public final class MechanoQuantReviewPrototype implements PlugIn {
     /** Start the standalone review window on Swing's event-dispatch thread. */
     @Override public void run(String arg) {
         SwingUtilities.invokeLater(() -> new Window().setVisible(true));
+    }
+
+    private static final String MODEL_RESOURCE = "/com/will/mechanoquant/model/mechanoquant.onnx";
+
+    /**
+     * Discover the model in a resource JAR on Fiji's classpath. Accept an explicit file override
+     * for development and let Fiji resolve ONNX Runtime on the same classpath.
+     */
+    private static URL findOnnxModel() {
+        String override = System.getProperty("mechanoquant.onnx.model", "").trim();
+        URL model = MechanoQuantReviewPrototype.class.getResource(MODEL_RESOURCE);
+        if (!override.isEmpty()) {
+            try {
+                Path path = Paths.get(override);
+                if (!Files.isRegularFile(path) || !Files.isReadable(path)) {
+                    IJ.log("MechanoQuant could not read the specified ONNX model: " + path);
+                    return null;
+                }
+                model = path.toUri().toURL();
+            } catch (MalformedURLException | java.nio.file.InvalidPathException error) {
+                IJ.log("MechanoQuant could not resolve the specified ONNX model: " + override);
+                return null;
+            }
+        }
+        if (model == null) return null;
+        try {
+            Class.forName("ai.onnxruntime.OrtEnvironment", false, MechanoQuantReviewPrototype.class.getClassLoader());
+            return model;
+        } catch (ClassNotFoundException | LinkageError unavailable) {
+            IJ.log("MechanoQuant U-Net requires the ONNX Runtime JAR in Fiji's jars folder. Restart Fiji after adding it.");
+            return null;
+        }
     }
 
     /** Own the Swing controls and coordinate edits, fields, and background work. */
@@ -52,21 +90,16 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
         private final JLabel coordinates = new JLabel();
         private final ReviewTheme.Hint hint = new ReviewTheme.Hint();
         private final ReviewCanvas canvas = new ReviewCanvas(this);
-        private final JComboBox<ReviewFiles.Layout> layout = new JComboBox<ReviewFiles.Layout>(ReviewFiles.Layout.values());
-        private final JSpinner channel = new JSpinner(new SpinnerNumberModel(1, 1, 256, 1));
+        private final JComboBox<ReviewFiles.Layout> layout = new JComboBox<>(new ReviewFiles.Layout[]{ReviewFiles.Layout.FILES, ReviewFiles.Layout.SERIES, ReviewFiles.Layout.STACK});
         private final FileColumn ricm = new FileColumn("RICM");
         private final FileColumn measurements = new FileColumn("Measurement");
-        private final FileColumn masks = new FileColumn("Saved masks");
+        private final FileColumn masks = new FileColumn("Masks");
         private final JButton apply = button("Apply and review", this::loadInputs);
         private final DefaultListModel<ReviewField> fieldModel = new DefaultListModel<ReviewField>();
         private final JList<ReviewField> fieldList = new JList<ReviewField>(fieldModel);
         private final DefaultListModel<String> roiModel = new DefaultListModel<String>();
         private final JList<String> roiList = new JList<String>(roiModel);
-        private final JComboBox<EdgeDetector> edge = new JComboBox<EdgeDetector>(EdgeDetector.values());
-        private final JComboBox<String> threshold = new JComboBox<String>(
-                new String[] {"Default", "Otsu", "Triangle", "Li", "Yen"});
-        private final JComboBox<String> polarity = new JComboBox<String>(new String[] {"Bright edges", "Dark edges"});
-        private final JSpinner minimumArea = new JSpinner(new SpinnerNumberModel(500, 0, Integer.MAX_VALUE, 1));
+        private final JSpinner minimumArea = areaField(Integer.MAX_VALUE);
         private final JCheckBox watershed = check("Watershed", false);
         private final JCheckBox border = check("Exclude border regions", false);
         private final JSlider cutoff = new JSlider(0, 1000, 500);
@@ -74,7 +107,26 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
         private final JLabel pending = new JLabel(" ");
         private final JButton runCurrent = button("Segment", () -> runSegmentation(false));
         private final JButton runAll = button("Segment all", () -> runSegmentation(true));
+        private final URL localOnnxModel = findOnnxModel();
+        private final JComboBox<String> segmentationMode = new JComboBox<>(
+                localOnnxModel == null ? new String[]{"Classical"} : new String[]{"Classical", "U-Net"});
+        private static final int SIDEBAR_WIDTH = 260;
+        private final JPanel classicalSettings = column();
+        private final JPanel unetSettings = column();
+        private final JButton optionsToggle = new JButton("▸ Options");
+        private final JPanel classicalOptions = column();
+        private final JPanel unetOptions = column();
+        private final JSlider probability = new JSlider(0, 100, 50);
+        private final JLabel probabilityValue = new JLabel("0.50");
+        private final JSpinner unetArea = areaField(16777216);
+        private final JCheckBox gapRepair = check("Repair gaps", false);
+        private final JCheckBox fillPockets = check("Fill enclosed pockets", false);
+        private final JCheckBox frameRepair = check("Repair frame openings", false);
+        private final JCheckBox notchRepair = check("Repair cell notches", false);
+        private final JCheckBox unetWatershed = check("Watershed", false);
+        private final JCheckBox unetExcludeBorder = check("Exclude border regions", false);
         private final JButton auto = button("Auto", this::automaticThreshold);
+        private final JButton probabilityAuto = button("Auto", this::resetProbabilityCutoff);
         private final JButton undoButton = button("Undo", () -> undo(false));
         private final JButton redoButton = button("Redo", () -> undo(true));
         private final JButton delete = button("Delete", this::deleteSelection);
@@ -101,7 +153,7 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
         private final JLabel highValue = new JLabel();
         private final JSlider zoom = new JSlider(2, 800, 100);
         private final JLabel zoomValue = new JLabel("100%");
-        private final JButton labelColor = button("▾", this::openColorPopup);
+        private final JButton labelColor = button("", this::openColorPopup);
         private JPopupMenu colorPopup;
         private final Histogram histogram = new Histogram();
         private final JPanel displayControls = column();
@@ -110,7 +162,11 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
         private final JCheckBox saveOverlays = check("Overlay previews (.png)", false);
         private final JCheckBox saveMeasurements = check("Measurements (.csv)", false);
         private final JCheckBox saveHistory = check("Processing history (.csv)", false);
-        private final JComboBox<String> scope = new JComboBox<String>(new String[] {"All loaded fields", "Active field only"});
+        private final JCheckBox perImageFolder = check("New folder per image", false);
+        private final JCheckBox perTypeFolder = check("New folder per output type", false);
+        private final JCheckBox combinedMeasurements = check("Include combined measurements CSV", true);
+        // Keep these uncommitted input rows independent from the fields already open in Review.
+        private final JPanel pairingRows = column();
         private final JButton folder = button("Save to folder", this::export);
         private final JButton preview = button("Preview measurements", this::previewMeasurements);
         private final JLabel previewStatus = new JLabel(" ");
@@ -158,16 +214,16 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             String version = pluginPackage == null ? null : pluginPackage.getImplementationVersion();
             JLabel release = section(version == null ? "" : "v" + version);
             ReviewTheme.muted(release);
-            JPanel header = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
+            JPanel header = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
             header.add(title);
             header.add(release);
             header.setBorder(new javax.swing.border.CompoundBorder(
-                    BorderFactory.createMatteBorder(0, 0, 1, 0, ReviewTheme.LINE), new EmptyBorder(11, 16, 11, 16)));
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, ReviewTheme.LINE), new EmptyBorder(13, 18, 13, 18)));
             content.add(header, BorderLayout.NORTH);
             content.add(tabs, BorderLayout.CENTER);
             JPanel footer = new JPanel(new BorderLayout(12, 0));
             footer.setBorder(new javax.swing.border.CompoundBorder(
-                    BorderFactory.createMatteBorder(1, 0, 0, 0, ReviewTheme.LINE), new EmptyBorder(10, 16, 10, 16)));
+                    BorderFactory.createMatteBorder(1, 0, 0, 0, ReviewTheme.LINE), new EmptyBorder(12, 18, 12, 18)));
             ReviewTheme.muted(status);
             ReviewTheme.muted(coordinates);
             footer.add(status, BorderLayout.CENTER);
@@ -184,21 +240,32 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             ReviewTheme.primary(apply);
             ReviewTheme.primary(folder);
             ReviewTheme.apply(content);
+            optionsToggle.setBorder(new EmptyBorder(7, 9, 7, 9));
+            optionsToggle.setMaximumSize(new Dimension(Integer.MAX_VALUE, optionsToggle.getPreferredSize().height));
             for (JToggleButton settings : new JToggleButton[]{brushSettings, polygonSettings}) {
-                settings.setBorder(new EmptyBorder(7, 5, 7, 5));
+                settings.setBorder(new EmptyBorder(8, 5, 8, 5));
                 // Let the chevron toggle its popup before Swing handles outside clicks.
-                settings.putClientProperty("doNotCancelPopup", edge.getClientProperty("doNotCancelPopup"));
+                settings.putClientProperty("doNotCancelPopup", segmentationMode.getClientProperty("doNotCancelPopup"));
             }
-            labelColor.putClientProperty("doNotCancelPopup", edge.getClientProperty("doNotCancelPopup"));
-            title.setFont(ReviewTheme.FONT.deriveFont(Font.BOLD, 18f));
+            labelColor.putClientProperty("doNotCancelPopup", segmentationMode.getClientProperty("doNotCancelPopup"));
+            title.setFont(ReviewTheme.FONT.deriveFont(Font.BOLD, 19f));
             release.setFont(title.getFont());
             pending.setForeground(ReviewTheme.PENDING);
+            pending.setFont(ReviewTheme.FONT.deriveFont(13f));
             status.setFont(ReviewTheme.FONT.deriveFont(13f));
             coordinates.setFont(ReviewTheme.FONT.deriveFont(13f));
             labelColor.setIcon(new Swatch());
-            setMinimumSize(new Dimension(850, 560));
-            setSize(1230, 800);
-            setLocationRelativeTo(IJ.getInstance());
+            labelColor.setBorder(new EmptyBorder(5, 5, 5, 5));
+            labelColor.setPreferredSize(new Dimension(34, 27));
+            labelColor.getAccessibleContext().setAccessibleName("Label color");
+            labelColor.setToolTipText("Label color");
+            // Center the initial window in the usable screen area, excluding the menu bar and Dock.
+            Rectangle screen = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+            int width = Math.min(1450, screen.width);
+            int height = Math.min(1000, screen.height);
+            setMinimumSize(new Dimension(Math.min(850, width), Math.min(560, height)));
+            setBounds(screen.x + (screen.width - width) / 2, screen.y + (screen.height - height) / 2,
+                    width, height);
             syncControls();
         }
 
@@ -207,21 +274,38 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
          * masks.
          */
         private JPanel inputs() {
-            JPanel panel = new JPanel(new BorderLayout(8, 8));
-            panel.setBorder(new EmptyBorder(14, 14, 14, 14));
+            JPanel panel = new JPanel(new BorderLayout(0, 16));
+            panel.setBorder(new EmptyBorder(20, 20, 20, 20));
+            ReviewTheme.workflowSurface(panel);
             JPanel header = column();
             header.setBorder(new EmptyBorder(0, 0, 0, 0));
-            header.add(section("Pair inputs"));
-            header.add(Box.createVerticalStrut(5));
-            header.add(row(new JLabel("Input mode"), layout, new JLabel("RICM channel for combined files"), channel));
+            ReviewTheme.workflowSurface(header);
+            JPanel title = new JPanel(new BorderLayout());
+            ReviewTheme.workflowSurface(title);
+            JLabel heading = new JLabel("Pair inputs");
+            ReviewTheme.workflowTitle(heading);
+            ReviewTheme.heading(apply);
+            title.add(heading, BorderLayout.WEST);
+            title.add(apply, BorderLayout.EAST);
+            header.add(title);
+            JPanel modeRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+            ReviewTheme.workflowSurface(modeRow);
+            JLabel modeLabel = new JLabel("Input mode");
+            modeLabel.setBorder(new EmptyBorder(0, 0, 0, 8));
+            modeLabel.setLabelFor(layout);
+            modeRow.add(modeLabel);
+            modeRow.add(layout);
+            header.add(modeRow);
+            header.add(Box.createVerticalStrut(16));
+            JLabel instructions = new JLabel("Files pair by row. Use the arrows to reorder each list independently.");
+            ReviewTheme.muted(instructions);
+            header.add(instructions);
             panel.add(header, BorderLayout.NORTH);
-            JPanel lists = new JPanel(new GridLayout(1, 3, 12, 0));
-            lists.add(ricm.panel);
-            lists.add(measurements.panel);
-            lists.add(masks.panel);
-            panel.add(lists, BorderLayout.CENTER);
-            panel.add(row(new JLabel("Lists pair by visible order. Reorder each list independently."), apply),
-                    BorderLayout.SOUTH);
+            pairingRows.setBorder(new EmptyBorder(0, 0, 0, 0));
+            ReviewTheme.workflowSurface(pairingRows);
+            JScrollPane table = scroll(pairingRows);
+            ReviewTheme.workflowSurface(table.getViewport());
+            panel.add(table, BorderLayout.CENTER);
             return panel;
         }
 
@@ -230,28 +314,55 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             JPanel panel = new JPanel(new BorderLayout());
             JPanel left = new JPanel(new BorderLayout());
             left.setBorder(BorderFactory.createMatteBorder(0, 0, 0, 1, ReviewTheme.LINE));
-            left.setPreferredSize(new Dimension(228, 30));
+            left.setPreferredSize(new Dimension(SIDEBAR_WIDTH, 30));
             JPanel controls = column();
             controls.add(sectionRow("Images", fieldCount));
             controls.add(Box.createVerticalStrut(6));
-            controls.add(listPane(fieldList, 122));
-            controls.add(Box.createVerticalStrut(17));
-            controls.add(section("Classical segmentation"));
-            controls.add(labeled("Edge detector", edge));
-            controls.add(labeled("Threshold method", threshold));
-            controls.add(sectionRow("Gradient cutoff", cutoffValue));
-            controls.add(cutoff);
-            controls.add(row(auto));
-            controls.add(labeled("Gradient polarity", polarity));
-            controls.add(labeled("Minimum area (px²)", minimumArea));
-            controls.add(watershed);
-            controls.add(border);
-            controls.add(row(runCurrent, runAll));
+            controls.add(listPane(fieldList, 128));
+            controls.add(Box.createVerticalStrut(19));
+            controls.add(section("Segmentation"));
+            controls.add(labeled("Mode", segmentationMode));
+            // The containing sidebar already supplies the outer padding.
+            JPanel postprocessing = column();
+            for (JPanel group : new JPanel[]{classicalSettings, unetSettings, classicalOptions, unetOptions, postprocessing}) {
+                group.setBorder(BorderFactory.createEmptyBorder());
+            }
+            classicalSettings.add(cutoffRow("Gradient cutoff", cutoffValue, cutoff, auto));
+            classicalOptions.add(watershed);
+            classicalOptions.add(border);
+            classicalOptions.add(labeled("Minimum area (px²)", minimumArea));
+            unetSettings.add(cutoffRow("Probability cutoff", probabilityValue, probability, probabilityAuto));
+            for (JCheckBox option : new JCheckBox[]{gapRepair, fillPockets, frameRepair, notchRepair,
+                    unetWatershed, unetExcludeBorder}) unetOptions.add(option);
+            unetOptions.add(labeled("Minimum area (px²)", unetArea));
+            controls.add(classicalSettings);
+            controls.add(unetSettings);
+            postprocessing.add(classicalOptions);
+            postprocessing.add(unetOptions);
+            unetOptions.setVisible(false);
+            postprocessing.setVisible(false);
+            optionsToggle.setHorizontalAlignment(SwingConstants.LEFT);
+            optionsToggle.getAccessibleContext().setAccessibleName("Options");
+            optionsToggle.getAccessibleContext().setAccessibleDescription("Expand post-processing options");
+            optionsToggle.addActionListener(event -> {
+                boolean expanded = !postprocessing.isVisible();
+                optionsToggle.setText(expanded ? "▾ Options" : "▸ Options");
+                optionsToggle.getAccessibleContext().setAccessibleDescription(
+                        expanded ? "Collapse post-processing options" : "Expand post-processing options");
+                postprocessing.setVisible(expanded);
+            });
+            controls.add(Box.createVerticalStrut(8));
+            controls.add(optionsToggle);
+            postprocessing.setBorder(new EmptyBorder(6, 0, 0, 0));
+            controls.add(postprocessing);
+            controls.add(Box.createVerticalStrut(8));
+            controls.add(alignedRow(runCurrent, runAll));
+            controls.add(Box.createVerticalStrut(5));
             controls.add(pending);
-            controls.add(Box.createVerticalStrut(13));
+            controls.add(Box.createVerticalStrut(17));
             controls.add(sectionRow("ROIs", roiCount));
             controls.add(Box.createVerticalStrut(6));
-            controls.add(listPane(roiList, 122));
+            controls.add(listPane(roiList, 128));
             left.add(scroll(controls), BorderLayout.CENTER);
             left.add(hint, BorderLayout.SOUTH);
             panel.add(left, BorderLayout.WEST);
@@ -325,12 +436,13 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
                 canvas.autoFit = autoFit.isSelected();
                 if (canvas.autoFit) canvas.fit();
             });
-            right.add(row(autoFit, button("Fit", canvas::fit), button("100%", canvas::actualSize)));
-            right.add(Box.createVerticalStrut(10));
+            right.add(alignedRow(autoFit, button("Fit", canvas::fit), button("100%", canvas::actualSize)));
+            right.add(Box.createVerticalStrut(18));
             displayControls.setBorder(new EmptyBorder(0, 0, 0, 0));
             displayControls.add(section("Display limits"));
             displayControls.add(Box.createVerticalStrut(6));
             displayControls.add(histogram);
+            displayControls.add(Box.createVerticalStrut(4));
             JPanel limits = new JPanel(new BorderLayout());
             ReviewTheme.muted(lowValue);
             ReviewTheme.muted(highValue);
@@ -339,7 +451,8 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             limits.setMaximumSize(new Dimension(Integer.MAX_VALUE, 23));
             displayControls.add(limits);
             displayControls.add(new ReviewTheme.RangeControl(displayLow.getModel(), displayHigh.getModel()));
-            displayControls.add(row(button("Auto", () -> adjustDisplay(true)), button("Reset", () -> adjustDisplay(false))));
+            displayControls.add(Box.createVerticalStrut(4));
+            displayControls.add(alignedRow(button("Auto", () -> adjustDisplay(true)), button("Reset", () -> adjustDisplay(false))));
             displayControls.add(showThreshold);
             right.add(displayControls);
             show.addActionListener(event -> {
@@ -356,13 +469,15 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
                 opacityValue.setText(opacity.getValue() + "%");
                 canvas.renderMask();
             });
-            overlay.setBorder(new EmptyBorder(10, 0, 0, 0));
+            overlay.setBorder(new EmptyBorder(18, 0, 0, 0));
             overlay.add(section("Overlay"));
+            overlay.add(Box.createVerticalStrut(5));
             JPanel colorRow = new JPanel(new BorderLayout(4, 0));
             colorRow.add(new JLabel("Label color"), BorderLayout.WEST);
             colorRow.add(labelColor, BorderLayout.EAST);
             colorRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, 37));
             overlay.add(colorRow);
+            overlay.add(Box.createVerticalStrut(5));
             overlay.add(sectionRow("Mask opacity", opacityValue));
             overlay.add(opacity);
             overlay.add(show);
@@ -371,32 +486,46 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             right.add(overlay);
             JScrollPane viewScroll = scroll(right);
             viewScroll.setBorder(BorderFactory.createMatteBorder(0, 1, 0, 0, ReviewTheme.LINE));
-            viewScroll.setPreferredSize(new Dimension(200, 30));
+            viewScroll.setPreferredSize(new Dimension(SIDEBAR_WIDTH, 30));
             panel.add(viewScroll, BorderLayout.EAST);
             return panel;
         }
 
-        /** Build the export scope, artifact choices, and measurement preview table. */
+        /** Build all-field export controls, destination grouping, and the measurement preview. */
         private JPanel exportPanel() {
             JPanel outer = new JPanel(new BorderLayout());
+            outer.setBorder(new EmptyBorder(20, 20, 20, 20));
+            ReviewTheme.workflowSurface(outer);
             JPanel panel = column();
-            panel.setBorder(new EmptyBorder(16, 16, 16, 16));
-            panel.add(labeled("Images", scope));
+            panel.setBorder(new EmptyBorder(0, 0, 0, 0));
+            ReviewTheme.workflowSurface(panel);
+            panel.add(section("Save files"));
+            panel.add(Box.createVerticalStrut(5));
             panel.add(saveMasks);
             panel.add(saveRois);
             panel.add(saveOverlays);
             panel.add(saveMeasurements);
             panel.add(saveHistory);
-            panel.add(row(preview, folder));
-            panel.add(new JLabel("Exports go into a new subfolder inside the destination."));
+            panel.add(Box.createVerticalStrut(12));
+            panel.add(perImageFolder);
+            panel.add(perTypeFolder);
+            panel.add(combinedMeasurements);
+            combinedMeasurements.setEnabled(false);
+            perImageFolder.addActionListener(event -> perTypeFolder.setVisible(!perImageFolder.isSelected()));
+            saveMeasurements.addActionListener(event -> combinedMeasurements.setEnabled(saveMeasurements.isSelected()));
+            panel.add(Box.createVerticalStrut(12));
+            ReviewTheme.heading(folder);
+            JPanel exportActions = alignedRow(preview, folder);
+            ReviewTheme.workflowSurface(exportActions);
+            panel.add(exportActions);
             ReviewTheme.muted(previewStatus);
             panel.add(previewStatus);
             outer.add(panel, BorderLayout.NORTH);
             previewTable.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
             previewScroll.setBorder(BorderFactory.createLineBorder(ReviewTheme.LINE));
+            ReviewTheme.workflowSurface(previewScroll.getViewport());
             previewScroll.setVisible(false);
             outer.add(previewScroll, BorderLayout.CENTER);
-            scope.addActionListener(event -> invalidatePreview());
             return outer;
         }
 
@@ -478,13 +607,111 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             }
         }
 
-        /** Update input controls when the selected file or channel layout changes. */
+        /** Rebuild the visible pairing table when the selected mode or any draft column changes. */
         private void wireInputs() {
             layout.addActionListener(event -> {
-                channel.setEnabled(layout.getSelectedItem() == ReviewFiles.Layout.CHANNELS);
-                measurements.panel.setVisible(layout.getSelectedItem() != ReviewFiles.Layout.CHANNELS);
+                for (FileColumn column : new FileColumn[]{ricm, measurements, masks}) {
+                    column.files.clear();
+                }
+                renderPairing();
             });
-            channel.setEnabled(false);
+            renderPairing();
+        }
+
+        /** Display paired files on a shared row with independent reorder and remove controls. */
+        private void renderPairing() {
+            pairingRows.removeAll();
+            ReviewFiles.Layout mode = (ReviewFiles.Layout) layout.getSelectedItem();
+            layout.setPrototypeDisplayValue(mode);
+            String choose = mode == ReviewFiles.Layout.STACK ? "Choose stack"
+                    : mode == ReviewFiles.Layout.SERIES ? "Choose series container" : "Choose files";
+            FileColumn[] columns = {ricm, measurements, masks};
+            JPanel heading = new JPanel(new BorderLayout(8, 0));
+            heading.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, ReviewTheme.LINE), new EmptyBorder(8, 8, 8, 8)));
+            JLabel fieldHeader = section("Field");
+            fieldHeader.setVerticalAlignment(SwingConstants.TOP);
+            fieldHeader.setPreferredSize(new Dimension(132, 24));
+            heading.add(fieldHeader, BorderLayout.WEST);
+            JPanel headings = new JPanel(new GridLayout(1, 3, 12, 0));
+            int count = 0;
+            for (FileColumn column : columns) {
+                JPanel cell = new JPanel(new BorderLayout(0, 4));
+                cell.add(section(column.label), BorderLayout.NORTH);
+                JButton picker = pairingButton(choose, () -> {
+                    column.pick(this, mode == ReviewFiles.Layout.FILES);
+                    renderPairing();
+                });
+                ReviewTheme.heading(picker);
+                cell.add(alignedRow(picker), BorderLayout.CENTER);
+                headings.add(cell);
+                count = Math.max(count, column.files.size());
+            }
+            heading.add(headings, BorderLayout.CENTER);
+            pairingRows.add(heading);
+            for (int index = 0; index < count; index++) {
+                final int rowIndex = index;
+                JPanel line = new JPanel(new BorderLayout(8, 0));
+                ReviewTheme.workflowSurface(line);
+                line.setBorder(BorderFactory.createCompoundBorder(
+                        BorderFactory.createMatteBorder(0, 0, 1, 0, ReviewTheme.LINE), new EmptyBorder(9, 8, 9, 8)));
+                JLabel number = new JLabel(Integer.toString(index + 1));
+                number.setVerticalAlignment(SwingConstants.TOP);
+                number.setPreferredSize(new Dimension(132, 24));
+                line.add(number, BorderLayout.WEST);
+                JPanel cells = new JPanel(new GridLayout(1, 3, 12, 0));
+                for (FileColumn column : columns) {
+                    JPanel cell = new JPanel(new BorderLayout(0, 5));
+                    ReviewTheme.workflowSurface(cell);
+                    File file = index < column.files.size() ? column.files.get(index) : null;
+                    JLabel name = new JLabel(file == null ? "—" : file.getName());
+                    if (file != null) name.setToolTipText(file.getPath());
+                    cell.add(name, BorderLayout.NORTH);
+                    if (file != null) {
+                        JButton up = pairingButton("↑", () -> moveInput(column, rowIndex, -1));
+                        JButton down = pairingButton("↓", () -> moveInput(column, rowIndex, 1));
+                        up.setEnabled(!busy && index > 0);
+                        down.setEnabled(!busy && index + 1 < count);
+                        JPanel actions = alignedRow(up, down, pairingButton("Remove", () -> {
+                            column.files.set(rowIndex, null);
+                            while (!column.files.isEmpty() && column.files.get(column.files.size() - 1) == null)
+                                column.files.remove(column.files.size() - 1);
+                            renderPairing();
+                        }));
+                        ReviewTheme.workflowSurface(actions);
+                        cell.add(actions, BorderLayout.CENTER);
+                    }
+                    cells.add(cell);
+                }
+                ReviewTheme.workflowSurface(cells);
+                line.add(cells, BorderLayout.CENTER);
+                pairingRows.add(line);
+            }
+            ReviewTheme.apply(pairingRows);
+            for (Component row : pairingRows.getComponents()) {
+                row.setMaximumSize(new Dimension(Integer.MAX_VALUE, row.getPreferredSize().height));
+            }
+            pairingRows.revalidate();
+            pairingRows.repaint();
+            apply.setEnabled(!busy && !ricm.files.isEmpty());
+        }
+
+        /** Move a file without shifting the other input columns. */
+        private void moveInput(FileColumn column, int index, int offset) {
+            if (busy) return;
+            int target = index + offset;
+            while (column.files.size() <= target) column.files.addElement(null);
+            File file = column.files.get(index);
+            column.files.set(index, column.files.get(target));
+            column.files.set(target, file);
+            renderPairing();
+        }
+
+        /** Guard pairing actions while background work owns the input session. */
+        private JButton pairingButton(String label, Runnable action) {
+            JButton control = button(label, () -> { if (!busy) action.run(); });
+            control.setEnabled(!busy);
+            return control;
         }
 
         /** Connect sliders, view changes, and list selections to the canvas and active field. */
@@ -522,12 +749,21 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
                     syncControls();
                 }
             });
-            edge.addActionListener(event -> changeSettings(true));
-            threshold.addActionListener(event -> changeSettings(true));
-            polarity.addActionListener(event -> changeSettings(true));
-            watershed.addActionListener(event -> changeSettings(false));
-            border.addActionListener(event -> changeSettings(false));
-            minimumArea.addChangeListener(event -> changeSettings(false));
+            segmentationMode.addActionListener(event -> changeUnetSettings());
+            probability.addChangeListener(event -> {
+                if (syncing || active == null || busy) return;
+                changeUnetSettings();
+                if (active.probabilityPlane == null) return;
+                if (canvas.view != ReviewCanvas.View.PROBABILITY) view.setSelectedItem("Probability");
+                else canvas.renderSource();
+            });
+            unetArea.addChangeListener(event -> changeUnetSettings());
+            for (JCheckBox option : new JCheckBox[]{gapRepair, fillPockets, frameRepair, notchRepair,
+                    unetWatershed, unetExcludeBorder})
+                option.addActionListener(event -> changeUnetSettings());
+            watershed.addActionListener(event -> changeSettings());
+            border.addActionListener(event -> changeSettings());
+            minimumArea.addChangeListener(event -> changeSettings());
             cutoff.addChangeListener(event -> {
                 if (syncing || active == null || busy || active.gradient == null) return;
                 active.settings.cutoff = cutoff.getValue() / 1000.0;
@@ -536,7 +772,10 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             });
             view.addActionListener(event -> {
                 if (syncing || active == null || busy) return;
-                canvas.setView(ReviewCanvas.View.values()[view.getSelectedIndex()]);
+                Object selected = view.getSelectedItem();
+                canvas.setView("Mask".equals(selected) ? ReviewCanvas.View.MASK
+                        : "Probability".equals(selected) ? ReviewCanvas.View.PROBABILITY
+                        : "Gradient + threshold".equals(selected) ? ReviewCanvas.View.GRADIENT : ReviewCanvas.View.SOURCE);
                 status("");
                 refreshDisplayControls();
                 refreshFooter();
@@ -591,10 +830,9 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
         private void loadInputs() {
             if (busy || !confirmDiscard()) return;
             ReviewFiles.Layout mode = (ReviewFiles.Layout) layout.getSelectedItem();
-            File[] sources = ricm.files(), paired = mode == ReviewFiles.Layout.CHANNELS ? new File[0] : measurements.files();
+            File[] sources = ricm.files(), paired = measurements.files();
             File[] saved = masks.files();
-            int segChannel = (Integer) channel.getValue();
-            work("Opening inputs…", progress -> ReviewFiles.load(mode, sources, paired, saved, segChannel, progress), loaded -> {
+            work("Opening inputs…", progress -> ReviewFiles.load(mode, sources, paired, saved, 1, progress), loaded -> {
                 ReviewFiles.close(fields);
                 fields = loaded;
                 invalidatePreview();
@@ -615,7 +853,6 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             if (field != null) field.settings = field.lastRun == null ? new ReviewField.Settings() : field.lastRun.copy();
             status("");
             workflowMessage = "";
-            if (scope.getSelectedIndex() == 1) invalidatePreview();
             undo.clear();
             redo.clear();
             canvas.setField(field);
@@ -633,42 +870,89 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             if (active == null) return;
             syncing = true;
             ReviewField.Settings settings = active.settings;
-            edge.setSelectedItem(settings.edge);
-            threshold.setSelectedItem(settings.method);
-            polarity.setSelectedIndex(settings.bright ? 0 : 1);
             minimumArea.setValue(settings.area);
             watershed.setSelected(settings.watershed);
             border.setSelected(settings.excludeBorder);
-            view.setSelectedIndex(canvas.view.ordinal());
+            segmentationMode.setSelectedIndex(settings.unet ? 1 : 0);
+            probability.setValue((int) Math.round(settings.probability * 100));
+            gapRepair.setSelected(settings.gapRepair);
+            fillPockets.setSelected(settings.fillPockets);
+            frameRepair.setSelected(settings.frameRepair);
+            notchRepair.setSelected(settings.notchRepair);
+            unetArea.setValue(settings.unetArea);
+            unetWatershed.setSelected(settings.unetWatershed);
+            unetExcludeBorder.setSelected(settings.unetExcludeBorder);
+            syncSegmentationMode(settings.unet);
             syncing = false;
             refreshThreshold(true);
         }
 
-        /** Save a pending parameter change without replacing the field's current edited mask. */
-        private void changeSettings(boolean thresholdChanged) {
+        /** Save U-Net draft controls and switch view choices without modifying the editable mask. */
+        private void changeUnetSettings() {
             if (syncing || active == null || busy) return;
             ReviewField.Settings settings = active.settings;
-            EdgeDetector previous = settings.edge;
-            settings.edge = (EdgeDetector) edge.getSelectedItem();
-            settings.method = (String) threshold.getSelectedItem();
-            settings.bright = polarity.getSelectedIndex() == 0;
+            boolean wasUnet = settings.unet;
+            settings.unet = segmentationMode.getSelectedIndex() == 1;
+            settings.probability = probability.getValue() / 100.0;
+            settings.gapRepair = gapRepair.isSelected();
+            settings.fillPockets = fillPockets.isSelected();
+            settings.frameRepair = frameRepair.isSelected();
+            settings.notchRepair = notchRepair.isSelected();
+            settings.unetArea = (Integer) unetArea.getValue();
+            settings.areaFilter = settings.unetArea > 0;
+            settings.unetWatershed = unetWatershed.isSelected();
+            settings.unetExcludeBorder = unetExcludeBorder.isSelected();
+            if (wasUnet != settings.unet) {
+                syncing = true;
+                syncSegmentationMode(settings.unet);
+                syncing = false;
+                refreshDisplayControls();
+                refreshFooter();
+            }
+            syncControls();
+        }
+
+        /** Show only settings and image views that apply to the selected segmentation mode. */
+        private void syncSegmentationMode(boolean unet) {
+            classicalSettings.setVisible(!unet);
+            unetSettings.setVisible(unet);
+            classicalOptions.setVisible(!unet);
+            unetOptions.setVisible(unet);
+            if ((unet && canvas.view == ReviewCanvas.View.GRADIENT)
+                    || (!unet && canvas.view == ReviewCanvas.View.PROBABILITY)) canvas.setView(ReviewCanvas.View.SOURCE);
+            String detailView = unet ? "Probability" : "Gradient + threshold";
+            if (!detailView.equals(view.getItemAt(1))) {
+                view.setModel(new DefaultComboBoxModel<>(new String[]{"Source", detailView, "Mask"}));
+            }
+            view.setSelectedItem(canvas.view == ReviewCanvas.View.MASK ? "Mask"
+                    : canvas.view == ReviewCanvas.View.GRADIENT || canvas.view == ReviewCanvas.View.PROBABILITY
+                    ? detailView : "Source");
+        }
+
+        /** Create a minimum-area control whose blank text commits as zero. */
+        private static JSpinner areaField(int maximum) {
+            JSpinner field = new JSpinner(new SpinnerNumberModel(500, 0, maximum, 1));
+            JSpinner.NumberEditor editor = (JSpinner.NumberEditor) field.getEditor();
+            javax.swing.text.NumberFormatter formatter = new javax.swing.text.NumberFormatter(editor.getFormat()) {
+                @Override public Object stringToValue(String text) throws java.text.ParseException {
+                    return text.trim().isEmpty() ? Integer.valueOf(0) : super.stringToValue(text);
+                }
+            };
+            formatter.setValueClass(Integer.class);
+            formatter.setMinimum(0);
+            formatter.setMaximum(maximum);
+            editor.getTextField().setFormatterFactory(new javax.swing.text.DefaultFormatterFactory(formatter));
+            return field;
+        }
+
+        /** Save a pending parameter change without replacing the field's current edited mask. */
+        private void changeSettings() {
+            if (syncing || active == null || busy) return;
+            ReviewField.Settings settings = active.settings;
             settings.area = (Integer) minimumArea.getValue();
+            settings.classicalAreaFilter = settings.area > 0;
             settings.watershed = watershed.isSelected();
             settings.excludeBorder = border.isSelected();
-            if (thresholdChanged) {
-                settings.cutoff = null;
-                if (active.gradient != null && previous != settings.edge) {
-                    final ReviewField field = active;
-                    work("Updating gradient…", progress -> MechanoQuantPipeline.prepareThresholdPreview(field.source,
-                            settings.edge, false), gradient -> {
-                        installGradient(field, gradient);
-                        refreshThreshold(true);
-                        refreshDisplayControls();
-                    });
-                    return;
-                }
-                refreshThreshold(true);
-            }
             syncControls();
         }
 
@@ -677,6 +961,13 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             if (active == null || busy) return;
             active.settings.cutoff = null;
             refreshThreshold(true);
+        }
+
+        /** Restore the model's default cutoff and preview it on the active probability plane. */
+        private void resetProbabilityCutoff() {
+            if (active == null || busy || active.probabilityPlane == null) return;
+            probability.setValue(50);
+            if (canvas.view != ReviewCanvas.View.PROBABILITY) view.setSelectedItem("Probability");
         }
 
         /** Resolve the active cutoff and optionally synchronize the slider with it. */
@@ -704,17 +995,25 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
         }
 
         /**
-         * Run Classical segmentation for the current field or batch and install each returned
+         * Run the selected segmentation mode for the current field or batch and install each returned
          * mask on the UI thread.
          */
         private void runSegmentation(boolean all) {
             if (active == null || busy) return;
+            try {
+                (active.settings.unet ? unetArea : minimumArea).commitEdit();
+            } catch (java.text.ParseException invalidArea) {
+                status.setText("Enter a valid minimum area.");
+                return;
+            }
             List<ReviewField> targets = all ? new ArrayList<ReviewField>(fields) : Arrays.asList(active);
             if (all && targets.stream().anyMatch(field -> field.hasMask) &&
                     JOptionPane.showConfirmDialog(this, "Replace the working masks for all loaded fields?", "Segment all",
                             JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return;
             ReviewField.Settings settings = active.settings.copy();
-            work("Running Classical…", progress -> {
+            String method = settings.unet ? "U-Net" : "Classical";
+            work("Running " + method + "…", progress -> {
+                if (settings.unet) return segmentWithUnet(targets, settings, progress);
                 List<Segmentation> results = new ArrayList<Segmentation>();
                 try {
                     for (ReviewField field : targets) {
@@ -722,7 +1021,7 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
                         ImagePlus gradient = MechanoQuantPipeline.prepareThresholdPreview(field.source, settings.edge, false);
                         try {
                             byte[] mask = (byte[]) MechanoQuantPipeline.segmentForReview(gradient, settings.threshold(),
-                                    settings.area, settings.watershed, settings.excludeBorder).getPixels();
+                                    settings.classicalAreaFilter ? settings.area : 0, settings.watershed, settings.excludeBorder).getPixels();
                             results.add(new Segmentation(field, gradient, mask));
                         } catch (Exception error) {
                             gradient.close();
@@ -744,8 +1043,11 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
                     field.settings = settings.copy();
                     field.applied = settings.copy();
                     field.lastRun = settings.copy();
-                    field.record("Classical segmentation", settings.toString());
-                    installGradient(field, result.gradient);
+                    field.record(method + " segmentation", settings.toString()
+                            + (settings.unet ? " / " + localOnnxModel.getPath().substring(localOnnxModel.getPath().lastIndexOf('/') + 1) : ""));
+                    if (result.gradient != null) installGradient(field, result.gradient);
+                    if (result.probability != null) field.probabilityPlane = new ij.process.FloatProcessor(
+                            field.source.getWidth(), field.source.getHeight(), result.probability);
                 }
                 invalidatePreview();
                 show.setSelected(true);
@@ -757,8 +1059,24 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
                 canvas.renderMask();
                 refreshROIList();
                 fieldList.repaint();
-                setStatus("Classical complete · " + results.size() + " fields.");
+                setStatus(method + " complete · " + results.size() + " fields.");
             });
+        }
+
+        /** Run one CPU ONNX session for the batch and keep gradient data separate from U-Net masks. */
+        private List<Segmentation> segmentWithUnet(List<ReviewField> targets, ReviewField.Settings settings,
+                Consumer<String> progress) throws Exception {
+            List<Segmentation> results = new ArrayList<>();
+            try (OnnxUnet model = new OnnxUnet(localOnnxModel)) {
+                for (ReviewField field : targets) {
+                    progress.accept("Segmenting " + field.name());
+                    OnnxUnet.Prediction prediction = model.segment(field.source.getProcessor(), settings);
+                    results.add(new Segmentation(field, null, prediction.mask, prediction.probability));
+                }
+            } catch (LinkageError error) {
+                throw new IllegalStateException("Could not load the Java ONNX Runtime for this Fiji installation.", error);
+            }
+            return results;
         }
 
         /**
@@ -808,7 +1126,8 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
 
         /** Save source or gradient window limits on the active field and refresh its raster. */
         private void setDisplayRange(DisplayRange range, double low, double high) {
-            if (range.gradient) { active.gradientLow = low; active.gradientHigh = high; }
+            if (range.probability) { active.probabilityLow = low; active.probabilityHigh = high; }
+            else if (range.gradient) { active.gradientLow = low; active.gradientHigh = high; }
             else { active.sourceLow = low; active.sourceHigh = high; }
             syncRange(range, low, high);
             canvas.renderSource();
@@ -819,8 +1138,8 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             if (active == null) return;
             DisplayRange range = new DisplayRange(active, canvas.view);
             histogram.compute(range);
-            syncRange(range, range.gradient ? active.gradientLow : active.sourceLow,
-                    range.gradient ? active.gradientHigh : active.sourceHigh);
+            syncRange(range, range.probability ? active.probabilityLow : range.gradient ? active.gradientLow : active.sourceLow,
+                    range.probability ? active.probabilityHigh : range.gradient ? active.gradientHigh : active.sourceHigh);
         }
 
         /** Restore the dual-thumb range controls without treating the UI refresh as user input. */
@@ -931,13 +1250,7 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             else changed(before, "Merge ROIs");
         }
 
-        /** Return the reviewed fields within the currently selected export scope. */
-        private List<ReviewField> exportFields() {
-            return scope.getSelectedIndex() == 1 && active != null
-                    ? Arrays.asList(active) : new ArrayList<ReviewField>(fields);
-        }
-
-        /** Remove stale preview measurements after changing fields, masks, or export scope. */
+        /** Remove stale measurements after the reviewed inputs or masks change. */
         private void invalidatePreview() {
             if (!hasPreview) return;
             previewModel.setRowCount(0);
@@ -947,7 +1260,7 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
 
         /** Compute paired ROI measurements asynchronously and show the result in the export table. */
         private void previewMeasurements() {
-            List<ReviewField> selected = exportFields();
+            List<ReviewField> selected = new ArrayList<ReviewField>(fields);
             work("Preparing measurements…", progress -> ReviewFiles.previewMeasurements(selected, progress), result -> {
                 previewModel.setRowCount(0);
                 for (String[] row : result.rows) previewModel.addRow(row);
@@ -970,10 +1283,11 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
          */
         private void export() {
             if (busy || fields.isEmpty()) return;
-            List<ReviewField> selected = exportFields();
+            List<ReviewField> selected = new ArrayList<ReviewField>(fields);
             ReviewFiles.ExportOptions options = new ReviewFiles.ExportOptions(saveMasks.isSelected(), saveRois.isSelected(),
                     saveOverlays.isSelected(), saveMeasurements.isSelected(), saveHistory.isSelected(),
-                    canvas.color.getRGB(), canvas.opacity);
+                    canvas.color.getRGB(), canvas.opacity, perImageFolder.isSelected(),
+                    perTypeFolder.isSelected(), combinedMeasurements.isSelected());
             if (!(options.masks || options.rois || options.overlays || options.measurements || options.history)) {
                 setStatus("Choose at least one output.");
                 return;
@@ -1051,7 +1365,8 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
                 status.setText(workflowMessage.isEmpty() ? "No image loaded" : workflowMessage);
                 return;
             }
-            String depth = canvas.view == ReviewCanvas.View.GRADIENT && active.gradient != null ? "32-bit"
+            String depth = (canvas.view == ReviewCanvas.View.GRADIENT && active.gradient != null
+                    || canvas.view == ReviewCanvas.View.PROBABILITY && active.probabilityPlane != null) ? "32-bit"
                     : canvas.view == ReviewCanvas.View.MASK ? "8-bit" : active.source.getBitDepth() + "-bit";
             String info = active.input.getName() + " · " + active.source.getWidth() + " × " + active.source.getHeight() + " · " + depth;
             if (!workflowMessage.isEmpty()) info += " · " + workflowMessage;
@@ -1064,25 +1379,34 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
         private void syncControls() {
             boolean loaded = active != null && !busy;
             boolean source = loaded && canvas.view == ReviewCanvas.View.SOURCE;
-            apply.setEnabled(!busy);
+            apply.setEnabled(!busy && !ricm.files.isEmpty());
             folder.setEnabled(loaded);
-            scope.setEnabled(!busy);
-            preview.setEnabled(!busy && exportFields().stream().anyMatch(field -> field.hasMask && field.measurement != null));
+            preview.setEnabled(!busy && fields.stream().anyMatch(field -> field.hasMask && field.measurement != null));
             fieldCount.setText(Integer.toString(fields.size()));
-            zoom.setEnabled(loaded && !canvas.missingGradient());
+            zoom.setEnabled(loaded && !canvas.missingPreview());
             autoFit.setEnabled(loaded);
             outlines.setEnabled(source && show.isSelected());
             labels.setEnabled(source && show.isSelected());
             layout.setEnabled(!busy);
-            channel.setEnabled(!busy && layout.getSelectedItem() == ReviewFiles.Layout.CHANNELS);
             fieldList.setEnabled(!busy);
             roiList.setEnabled(source);
             runCurrent.setEnabled(loaded);
+            segmentationMode.setEnabled(loaded);
+            unetSettings.setVisible(active != null && active.settings.unet);
+            boolean hasProbability = active != null && active.probabilityPlane != null;
+            probability.setEnabled(loaded && hasProbability);
+            probabilityAuto.setEnabled(probability.isEnabled());
+            probabilityValue.setText(hasProbability ? String.format(Locale.ROOT, "%.2f", probability.getValue() / 100.0) : "—");
+            unetArea.setEnabled(loaded);
+            minimumArea.setEnabled(loaded);
+            for (JComponent control : new JComponent[]{gapRepair, fillPockets, frameRepair,
+                    notchRepair, unetWatershed, unetExcludeBorder})
+                control.setEnabled(loaded);
             runAll.setEnabled(loaded);
             view.setEnabled(loaded);
             cutoff.setEnabled(loaded && active.gradient != null);
             auto.setEnabled(loaded && active.gradient != null);
-            for (JComponent control : new JComponent[] {edge, threshold, polarity, minimumArea, watershed, border})
+            for (JComponent control : new JComponent[] {watershed, border})
                 control.setEnabled(loaded);
             toolButtons.forEach((tool, button) -> {
                 boolean available = source || tool == ReviewCanvas.Tool.PAN;
@@ -1102,20 +1426,28 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             delete.setEnabled(source && !canvas.selected.isEmpty());
             merge.setEnabled(source && canvas.selected.size() == 2);
             overlay.setVisible(canvas.view == ReviewCanvas.View.SOURCE);
-            showThreshold.setVisible(canvas.view == ReviewCanvas.View.GRADIENT);
-            displayControls.setVisible(!canvas.missingGradient() && canvas.view != ReviewCanvas.View.MASK);
-            ReviewField.Settings applied = active == null ? null : active.lastRun;
+            showThreshold.setVisible(canvas.view == ReviewCanvas.View.GRADIENT || canvas.view == ReviewCanvas.View.PROBABILITY);
+            displayControls.setVisible(!canvas.missingPreview() && canvas.view != ReviewCanvas.View.MASK);
+            ReviewField.Settings applied = active == null ? null
+                    : active.lastRun == null ? new ReviewField.Settings() : active.lastRun;
             ReviewField.Settings draft = active == null ? null : active.settings;
             boolean changed = applied != null && !applied.toString().equals(draft.toString());
             pending.setText(changed ? "Changes pending" : " ");
             ReviewTheme.pending(runCurrent, changed);
-            ReviewTheme.pending(edge, applied != null && applied.edge != draft.edge);
-            ReviewTheme.pending(threshold, applied != null && !applied.method.equals(draft.method));
-            ReviewTheme.pending(polarity, applied != null && applied.bright != draft.bright);
-            ReviewTheme.pending(minimumArea, applied != null && applied.area != draft.area);
-            ReviewTheme.pending(watershed, applied != null && applied.watershed != draft.watershed);
-            ReviewTheme.pending(border, applied != null && applied.excludeBorder != draft.excludeBorder);
-            ReviewTheme.pending(cutoff, applied != null && !java.util.Objects.equals(applied.cutoff, draft.cutoff));
+            ReviewTheme.pending(minimumArea, applied != null && !draft.unet && applied.area != draft.area);
+            ReviewTheme.pending(watershed, applied != null && !draft.unet && applied.watershed != draft.watershed);
+            ReviewTheme.pending(border, applied != null && !draft.unet && applied.excludeBorder != draft.excludeBorder);
+            ReviewTheme.pending(cutoff, applied != null && !draft.unet && !java.util.Objects.equals(applied.cutoff, draft.cutoff));
+            ReviewTheme.pending(segmentationMode, applied != null && applied.unet != draft.unet);
+            ReviewTheme.pending(probability, applied != null && draft.unet && applied.probability != draft.probability);
+            ReviewTheme.pending(gapRepair, applied != null && draft.unet && applied.gapRepair != draft.gapRepair);
+            ReviewTheme.pending(fillPockets, applied != null && draft.unet && applied.fillPockets != draft.fillPockets);
+            ReviewTheme.pending(frameRepair, applied != null && draft.unet && applied.frameRepair != draft.frameRepair);
+            ReviewTheme.pending(notchRepair, applied != null && draft.unet && applied.notchRepair != draft.notchRepair);
+            ReviewTheme.pending(unetArea, applied != null && draft.unet && applied.unetArea != draft.unetArea);
+            ReviewTheme.pending(unetWatershed, applied != null && draft.unet && applied.unetWatershed != draft.unetWatershed);
+            ReviewTheme.pending(unetExcludeBorder, applied != null && draft.unet
+                    && applied.unetExcludeBorder != draft.unetExcludeBorder);
             String body;
             if (active == null) body = "Click an ROI to select it.";
             else if (!source) body = "Drag to pan. Switch to Source to edit.";
@@ -1170,13 +1502,18 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
 
         /** Carry a background segmentation result until the UI can apply it. */
         private static final class Segmentation {
-            final ReviewField field; final ImagePlus gradient; final byte[] mask;
+            final ReviewField field; final ImagePlus gradient; final byte[] mask; final float[] probability;
             /**
              * Hold the segmentation outputs associated with one field until the UI can install
              * them.
              */
             Segmentation(ReviewField field, ImagePlus gradient, byte[] mask) {
-                this.field = field; this.gradient = gradient; this.mask = mask;
+                this(field, gradient, mask, null);
+            }
+
+            /** Carry both the binary mask and its continuous preview from a U-Net run. */
+            Segmentation(ReviewField field, ImagePlus gradient, byte[] mask, float[] probability) {
+                this.field = field; this.gradient = gradient; this.mask = mask; this.probability = probability;
             }
         }
 
@@ -1190,13 +1527,14 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
         }
 
         private static final class DisplayRange {
-            final boolean gradient; final ImageProcessor samples; final double min; final double max;
+            final boolean gradient, probability; final ImageProcessor samples; final double min; final double max;
             /** Select the underlying intensity processor and bounds for display controls. */
             DisplayRange(ReviewField field, ReviewCanvas.View view) {
                 gradient = view == ReviewCanvas.View.GRADIENT && field.gradient != null;
-                samples = (gradient ? field.gradient : field.source).getProcessor();
-                min = gradient ? 0 : field.sourceMin;
-                max = gradient ? 1 : field.sourceMax;
+                probability = view == ReviewCanvas.View.PROBABILITY && field.probabilityPlane != null;
+                samples = probability ? field.probabilityPlane : (gradient ? field.gradient : field.source).getProcessor();
+                min = gradient || probability ? 0 : field.sourceMin;
+                max = gradient || probability ? 1 : field.sourceMax;
             }
         }
 
@@ -1234,28 +1572,10 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
         private static final class FileColumn {
             private static final String LAST_INPUT_FOLDER = "mechanoquant.review.input.folder";
             private final String label;
-            final JPanel panel = new JPanel(new BorderLayout(0, 5));
             final DefaultListModel<File> files = new DefaultListModel<File>();
-            final JList<File> list = new JList<File>(files);
 
-            /** Build an ordered file selector for one role in the pairing workflow. */
-            FileColumn(String label) {
-                this.label = label;
-                panel.add(section(label), BorderLayout.NORTH);
-                list.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-                list.setCellRenderer(new DefaultListCellRenderer() {
-                    /** Render the review list item using its display label and selection state. */
-                    @Override public Component getListCellRendererComponent(JList<?> list, Object value, int index,
-                            boolean selected, boolean focus) {
-                        return super.getListCellRendererComponent(list, value == null ? "" : ((File) value).getName(), index, selected, focus);
-                    }
-                });
-                JScrollPane filesPane = new JScrollPane(list);
-                filesPane.setBorder(BorderFactory.createLineBorder(ReviewTheme.BORDER));
-                panel.add(filesPane, BorderLayout.CENTER);
-                panel.add(row(button("Choose…", this::pick), button("↑", () -> move(-1)),
-                        button("↓", () -> move(1)), button("Clear", files::clear)), BorderLayout.SOUTH);
-            }
+            /** Store the role associated with this ordered column. */
+            FileColumn(String label) { this.label = label; }
 
             /** Copy the current list in display order for input pairing. */
             File[] files() {
@@ -1268,12 +1588,11 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
              * Read a multiselection from the native file dialog and remember the last chosen
              * input directory.
              */
-            void pick() {
-                Frame owner = (Frame) SwingUtilities.getWindowAncestor(panel);
+            void pick(Frame owner, boolean multiple) {
                 FileDialog dialog = new FileDialog(owner, "Choose " + label, FileDialog.LOAD);
                 File[] chosen;
                 try {
-                    dialog.setMultipleMode(true);
+                    dialog.setMultipleMode(multiple);
                     String last = Prefs.get(LAST_INPUT_FOLDER, "");
                     if (!last.isEmpty() && new File(last).isDirectory()) dialog.setDirectory(last);
                     dialog.setVisible(true);
@@ -1288,14 +1607,6 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
                 for (File file : chosen) files.addElement(file);
             }
 
-            /** Move the highlighted input file by one position to correct the pairing order. */
-            void move(int direction) {
-                int current = list.getSelectedIndex(), next = current + direction;
-                if (current < 0 || next < 0 || next >= files.size()) return;
-                File file = files.remove(current);
-                files.add(next, file);
-                list.setSelectedIndex(next);
-            }
         }
 
         /** Create a button with an action callback. */
@@ -1338,13 +1649,40 @@ public final class MechanoQuantReviewPrototype implements PlugIn {
             return panel;
         }
 
+        /** Keep Auto centered beside the cutoff label, readout, and slider. */
+        private static JPanel cutoffRow(String title, JLabel value, JSlider slider, JButton auto) {
+            JPanel controls = new JPanel(new BorderLayout());
+            controls.add(sectionRow(title, value), BorderLayout.NORTH);
+            controls.add(slider, BorderLayout.CENTER);
+            JPanel action = new JPanel(new GridBagLayout());
+            action.add(auto);
+            JPanel row = new JPanel(new BorderLayout(7, 0));
+            row.add(controls, BorderLayout.CENTER);
+            row.add(action, BorderLayout.EAST);
+            row.setMaximumSize(new Dimension(Integer.MAX_VALUE, row.getPreferredSize().height));
+            return row;
+        }
+
         /** Stack a control under a descriptive label. */
         private static JPanel labeled(String text, JComponent input) {
-            JPanel panel = new JPanel(new BorderLayout(2, 4));
-            panel.setBorder(new EmptyBorder(3, 0, 4, 0));
+            JPanel panel = new JPanel(new BorderLayout(0, 2));
+            panel.setBorder(new EmptyBorder(2, 0, 3, 0));
             panel.add(new JLabel(text), BorderLayout.NORTH);
             panel.add(input, BorderLayout.CENTER);
             panel.setMaximumSize(new Dimension(Integer.MAX_VALUE, 55));
+            return panel;
+        }
+
+        /** Align the first sidebar button with the input fields and use the web button gap. */
+        private static JPanel alignedRow(JComponent... items) {
+            JPanel panel = new JPanel();
+            panel.setLayout(new BoxLayout(panel, BoxLayout.X_AXIS));
+            for (int i = 0; i < items.length; i++) {
+                if (i > 0) panel.add(Box.createHorizontalStrut(7));
+                panel.add(items[i]);
+            }
+            panel.add(Box.createHorizontalGlue());
+            panel.setMaximumSize(new Dimension(Integer.MAX_VALUE, 36));
             return panel;
         }
 

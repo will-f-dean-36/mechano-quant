@@ -34,7 +34,7 @@ import java.util.TreeSet;
  */
 final class ReviewCanvas extends JComponent {
     enum Tool { BRUSH, POLYGON, SELECT, SPLIT, PAN }
-    enum View { SOURCE, GRADIENT, MASK }
+    enum View { SOURCE, GRADIENT, MASK, PROBABILITY }
 
     /** Send canvas events to the window without giving the renderer access to UI controls. */
     interface Listener {
@@ -242,6 +242,17 @@ final class ReviewCanvas extends JComponent {
     /** Check whether Gradient view needs to show instructions instead of a raster. */
     boolean missingGradient() { return field != null && view == View.GRADIENT && field.gradient == null; }
 
+    /** Check whether the selected derived view needs a segmentation result. */
+    boolean missingPreview() {
+        return missingGradient() || field != null && view == View.PROBABILITY && field.probabilityPlane == null;
+    }
+
+    /** Return samples for the current raster and cursor readout. */
+    private ImageProcessor currentSamples() {
+        if (view == View.PROBABILITY) return field.probabilityPlane;
+        return (view == View.GRADIENT ? field.gradient : field.source).getProcessor();
+    }
+
     /** Return the field width in source pixels. */
     private int width() { return field.source.getWidth(); }
     /** Return the field height in source pixels. */
@@ -268,25 +279,29 @@ final class ReviewCanvas extends JComponent {
             repaint();
             return;
         }
-        if (missingGradient()) {
+        if (missingPreview()) {
             sourceRaster = null;
             repaint();
             return;
         }
         boolean gradient = view == View.GRADIENT;
-        ImageProcessor samples = (gradient ? field.gradient : field.source).getProcessor();
-        double low = gradient ? field.gradientLow : field.sourceLow;
-        double high = gradient ? field.gradientHigh : field.sourceHigh;
+        boolean probability = view == View.PROBABILITY;
+        ImageProcessor samples = currentSamples();
+        double low = probability ? field.probabilityLow : gradient ? field.gradientLow : field.sourceLow;
+        double high = probability ? field.probabilityHigh : gradient ? field.gradientHigh : field.sourceHigh;
         double thresholdLow = samples.getMinThreshold();
         double thresholdHigh = samples.getMaxThreshold();
-        sourceRaster = new BufferedImage(width(), height(), BufferedImage.TYPE_INT_RGB);
+        // Reuse the raster during cutoff drags; refill its pixels at the current threshold.
+        if (sourceRaster == null || sourceRaster.getWidth() != width() || sourceRaster.getHeight() != height())
+            sourceRaster = new BufferedImage(width(), height(), BufferedImage.TYPE_INT_RGB);
         int[] rgb = ((DataBufferInt) sourceRaster.getRaster().getDataBuffer()).getData();
         double scale = high > low ? 255 / (high - low) : 0;
         for (int i = 0; i < rgb.length; i++) {
             float sample = samples.getf(i);
             int gray = (int) Math.max(0, Math.min(255, (sample - low) * scale));
-            boolean passed = gradient && showThreshold && thresholdLow != ImageProcessor.NO_THRESHOLD
-                    && sample >= thresholdLow && sample <= thresholdHigh;
+            boolean passed = showThreshold && (probability ? sample >= (float) field.settings.probability
+                    : gradient && thresholdLow != ImageProcessor.NO_THRESHOLD
+                    && sample >= thresholdLow && sample <= thresholdHigh);
             rgb[i] = passed ? (255 << 16) | (gray / 2 << 8) | gray / 2 : gray * 0x010101;
         }
         repaint();
@@ -329,9 +344,10 @@ final class ReviewCanvas extends JComponent {
         // Fill every repaint, including resize events with no mouse movement.
         graphics.setColor(ReviewTheme.WORKSPACE);
         graphics.fillRect(0, 0, getWidth(), getHeight());
-        if (field == null || missingGradient()) {
+        if (field == null || missingPreview()) {
             graphics.setColor(new Color(180, 192, 209));
             graphics.drawString(field == null ? "Choose RICM images in Inputs to start."
+                    : view == View.PROBABILITY ? "Run U-Net for this image to view its probabilities."
                     : "Run Classical segmentation for this image to view the gradient.", 24, 32);
             return;
         }
@@ -452,7 +468,7 @@ final class ReviewCanvas extends JComponent {
 
     /** Start the current tool gesture or select the ROI under the pointer. */
     private void pressed(MouseEvent e) {
-        if (busy || field == null || missingGradient()) return;
+        if (busy || field == null || missingPreview()) return;
         requestFocusInWindow();
         if (!SwingUtilities.isLeftMouseButton(e) && !SwingUtilities.isMiddleMouseButton(e)) return;
         pointer = at(e.getPoint());
@@ -490,7 +506,7 @@ final class ReviewCanvas extends JComponent {
 
     /** Update the cursor, pan, brush stroke, or freehand path from pointer movement. */
     private void moved(MouseEvent e, boolean dragging) {
-        if (field == null || missingGradient()) return;
+        if (field == null || missingPreview()) return;
         alt = e.isAltDown();
         if (dragging && panOrigin != null) {
             panX += e.getX() - panOrigin.x;
@@ -512,11 +528,10 @@ final class ReviewCanvas extends JComponent {
         if (inside(pointer)) {
             int x = (int) pointer.x;
             int y = (int) pointer.y;
-            boolean gradient = view == View.GRADIENT && field.gradient != null;
-            ImagePlus source = gradient ? field.gradient : field.source;
+            String sampleName = view == View.GRADIENT ? "gradient" : view == View.PROBABILITY ? "probability" : "intensity";
             String pixel = "x " + x + ", y " + y;
             if (view != View.MASK) pixel += String.format(java.util.Locale.ROOT, " · %s %.6g",
-                    gradient ? "gradient" : "intensity", source.getProcessor().getf(x, y));
+                    sampleName, currentSamples().getf(x, y));
             listener.status(pixel);
         } else listener.status("");
         repaint();
@@ -548,7 +563,7 @@ final class ReviewCanvas extends JComponent {
 
     /** Zoom at the cursor with Alt or Option, or pan at the current scale. */
     private void wheel(MouseWheelEvent e) {
-        if (field == null || missingGradient() || busy || down != null) return;
+        if (field == null || missingPreview() || busy || down != null) return;
         if (e.isAltDown()) {
             zoomAt(zoom * Math.pow(1.12, -e.getPreciseWheelRotation()), e.getPoint());
             alt = true;

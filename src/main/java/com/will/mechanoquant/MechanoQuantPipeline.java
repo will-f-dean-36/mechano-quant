@@ -171,9 +171,9 @@ public final class MechanoQuantPipeline {
             List<Roi> rois = new ArrayList<Roi>();
             for (ConnectedComponents.Component component :
                     ConnectedComponents.findForegroundComponents(pixels, width, height, false)) {
-                if (component.area() < minArea) continue;
                 Roi roi = componentToRoi(component, width, height);
-                if (roi != null && (!excludeBorder || !touchesImageBorder(roi, width, height))) {
+                if (roi != null && (!excludeBorder || !touchesImageBorder(roi, width, height))
+                        && component.area() >= minArea) {
                     rois.add(roi);
                 }
             }

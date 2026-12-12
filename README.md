@@ -66,26 +66,56 @@ If the plugin does not appear:
 - restart Fiji completely
 - check `Help > Refresh Menus`
 
-## Classical review prototype
+## Review prototype
 
 Open **Plugins → CPMM → MechanoQuant Review (Prototype)** in Fiji.
 
-1. In **Inputs**, select file lists, paired containers, an ImageJ stack, or
-   combined multichannel files. File lists pair in the order shown. Saved
-   binary masks can be supplied before applying the inputs.
-2. In **Review**, run Classical on the current field or across the batch.
-   Move the cutoff to preview and rerun a different threshold. Select ROIs
-   in the list or on the image, then edit with the brush, polygon, merge,
-   and split tools. Option/Alt reverses brush add/erase and modifies scroll
-   to zoom. Undo history is local to the active field.
-3. In **Export**, select masks, ImageJ ROI ZIPs, overlay previews, measurement
-   CSV, and processing history as needed. Stack masks and ROI entries retain
-   the original plane positions. Measurements use the current ROIs and the
-   batch reader’s measurement channel and timepoint selection (at the first
-   Z plane). The original input files stay in place.
+1. In **Inputs**, choose **File list**, **Series container**, or **Stack**.
+   Add RICM, optional measurements, and optional saved masks with the
+   mode-specific Choose buttons. Verify the visible row pairing, reorder
+   files if needed, then click **Apply and review**.
+2. In **Review**, choose **Classical** or **U-Net**. **Segment** applies the
+   draft to the active field, and **Segment all** applies it across the
+   loaded fields. Classical uses a Sobel gradient and ImageJ's Default
+   automatic threshold. U-Net predicts a probability plane and starts at a
+   0.50 cutoff. Inspect either plane after running segmentation. The
+   cutoff changes its preview until you apply it with **Segment**.
+   **Options** contains mode-specific cleanup controls. An empty or zero
+   minimum area turns off size exclusion.
+3. Edit in **Source** with the Brush, Polygon, and Split tools or select ROIs
+   by clicking a region or its entry in the list. Shift-click toggles
+   additional regions. Brush and Polygon settings are under their chevrons.
+   Option/Alt reverses Brush Add/Erase and modifies scroll to zoom.
+   Display limits affect the preview only. Undo is local to the active field.
+4. In **Export**, choose masks, ImageJ ROI ZIPs, overlay previews,
+   measurements, or processing history. Export includes all loaded fields.
+   Save directly in the destination or group outputs by source image or
+   output type. Stack masks and ROI ZIPs retain the original positions,
+   including when some planes have no mask. Measurements are written per
+   paired field, with an optional combined CSV enabled by default.
 
-The prototype runs the Classical Fiji pipeline. U-Net integration is future
-work. The existing MechanoQuant command remains available.
+### Local U-Net installation
+
+Use a separate Fiji test installation for the development build.
+
+| Artifact | Install folder |
+| --- | --- |
+| Development MechanoQuant plugin JAR | `plugins/` |
+| ONNX Runtime Java JAR (`onnxruntime-1.23.2.jar` in the local test) | `jars/` |
+| MechanoQuant model resource JAR | `jars/` |
+
+Restart Fiji and open the review prototype from the Plugins menu. The
+Mode selector offers U-Net when the runtime and model are available.
+The model resource entry is
+`com/will/mechanoquant/model/mechanoquant.onnx`. The
+[ML repository's ONNX tools](https://github.com/will-f-dean-36/mechano-quant-ml/tree/onnx-local/experiments/onnx)
+export a checkpoint, compare Python and Java output, and package that entry
+into a JAR. The JVM property `mechanoquant.onnx.model` can point to an
+alternate model during development.
+
+The local test used Fiji's macOS ARM64 launcher and the installed JARs.
+Update-site delivery and the Windows and Linux runtime paths still need
+release testing.
 
 ## Source code map
 
@@ -105,18 +135,28 @@ source plane.
 | `ReviewField` and `ReviewRegions` | Store the current binary mask and its provenance and compute component geometry for selection, editing, and export. |
 | `ReviewFiles` | Preserve source indexing during import and export and reuse the batch reader for paired measurements. |
 | `ReviewTheme` and `ReviewColorPicker` | Style the prototype's Swing controls and update the overlay color independently of mask pixels. |
+| `OnnxUnet` | Load the packaged model, check its metadata, run one CPU inference session per segmentation action, and return probabilities plus the processed binary mask. |
+| `UnetPreprocessing` | Match the checkpoint's Python illumination correction and percentile normalization on the original source pixels. |
+| `UnetPostprocessing` | Propose mask repairs and compare their brightness with nearby foreground and exterior background. |
 
 Parameter controls hold draft values. A field records the parameters used to
 produce its mask separately from display contrast, zoom, and later edits.
 Background work returns to the Swing event thread before installing results in
 the editor. The Python training pipeline and browser prototype live in the
-separate `mechanoquant-ml` project.
+separate `mechano-quant-ml` project.
+
+U-Net cleanup runs in this order when enabled: gap repair, pocket filling,
+frame opening repair, notch repair, watershed, border exclusion, and final
+area exclusion. The first four stages use the normalized source image to
+score proposed additions. Watershed, border exclusion, and area exclusion
+operate on the binary mask. The probability view keeps the original model
+output.
 
 ## Building From Source
 
 ### Requirements
 
-- JDK 8 or newer
+- JDK 21 for the documented development build
 - Maven
 
 ### Build
