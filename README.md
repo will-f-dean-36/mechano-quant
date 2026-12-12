@@ -66,6 +66,52 @@ If the plugin does not appear:
 - restart Fiji completely
 - check `Help > Refresh Menus`
 
+## Classical review prototype
+
+Open **Plugins → CPMM → MechanoQuant Review (Prototype)** in Fiji.
+
+1. In **Inputs**, select file lists, paired containers, an ImageJ stack, or
+   combined multichannel files. File lists pair in the order shown. Saved
+   binary masks can be supplied before applying the inputs.
+2. In **Review**, run Classical on the current field or across the batch.
+   Move the cutoff to preview and rerun a different threshold. Select ROIs
+   in the list or on the image, then edit with the brush, polygon, merge,
+   and split tools. Option/Alt reverses brush add/erase and modifies scroll
+   to zoom. Undo history is local to the active field.
+3. In **Export**, select masks, ImageJ ROI ZIPs, overlay previews, measurement
+   CSV, and processing history as needed. Stack masks and ROI entries retain
+   the original plane positions. Measurements use the current ROIs and the
+   batch reader’s measurement channel and timepoint selection (at the first
+   Z plane). The original input files stay in place.
+
+The prototype runs the Classical Fiji pipeline. U-Net integration is future
+work. The existing MechanoQuant command remains available.
+
+## Source code map
+
+The Fiji menu entries live in `src/main/resources/plugins.config`. The original
+command opens the launcher, which chooses the single-image or batch command.
+Both use `MechanoQuantPipeline` for Classical segmentation. The pipeline derives
+edges from a scratch copy, thresholds and repairs the edge mask, and measures
+accepted ROIs on the original grayscale pixels.
+
+The separate review prototype is organized around one `ReviewField` per
+source plane.
+
+| Class | Responsibility |
+| --- | --- |
+| `MechanoQuantReviewPrototype` | Build the Swing tabs, coordinate field state and edit history, and schedule import, segmentation, and export on a worker. |
+| `ReviewCanvas` | Convert screen coordinates to source pixels, draw the review layers, and apply Brush, Polygon, Split, and selection gestures. |
+| `ReviewField` and `ReviewRegions` | Store the current binary mask and its provenance and compute component geometry for selection, editing, and export. |
+| `ReviewFiles` | Preserve source indexing during import and export and reuse the batch reader for paired measurements. |
+| `ReviewTheme` and `ReviewColorPicker` | Style the prototype's Swing controls and update the overlay color independently of mask pixels. |
+
+Parameter controls hold draft values. A field records the parameters used to
+produce its mask separately from display contrast, zoom, and later edits.
+Background work returns to the Swing event thread before installing results in
+the editor. The Python training pipeline and browser prototype live in the
+separate `mechanoquant-ml` project.
+
 ## Building From Source
 
 ### Requirements
