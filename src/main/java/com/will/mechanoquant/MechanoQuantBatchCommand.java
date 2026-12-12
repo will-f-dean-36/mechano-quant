@@ -577,7 +577,7 @@ public class MechanoQuantBatchCommand implements Command {
         }
     }
 
-    private static ResultsTable measureRoisOnImage(Roi[] rois, ImagePlus image, int measurements) {
+    static ResultsTable measureRoisOnImage(Roi[] rois, ImagePlus image, int measurements) {
         final ResultsTable rt = new ResultsTable();
         if (image == null) {
             return rt;

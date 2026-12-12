@@ -135,6 +135,46 @@ public final class MechanoQuantPipeline {
         return completeSegmentation(preparedWork, original, p, thresholdConfig, null, false);
     }
 
+    /**
+     * Finish the Classical segmentation for the review window without a ROI
+     * Manager. Keep the caller's normalized gradient available for display.
+     * Particle filtering and outlines use the same helpers as the existing
+     * single-image and batch commands.
+     */
+    static synchronized ByteProcessor segmentForReview(ImagePlus gradient, ThresholdConfig threshold,
+            int minArea, boolean watershed, boolean excludeBorder) {
+        int width = gradient.getWidth();
+        int height = gradient.getHeight();
+        ImagePlus work = gradient.duplicate();
+        boolean savedBackground = ij.Prefs.blackBackground;
+        boolean savedPadding = ij.Prefs.padEdges;
+        ImagePlus filled = null;
+        try {
+            ij.Prefs.blackBackground = true;
+            ij.Prefs.padEdges = false;
+            threshold.applyTo(work);
+            IJ.run(work, "Convert to Mask", "");
+            filled = fillEdgeOpenHolesHybrid(work);
+            if (watershed) new ij.plugin.filter.EDM().toWatershed(filled.getProcessor());
+            byte[] pixels = (byte[]) filled.getProcessor().getPixels();
+            List<Roi> rois = new ArrayList<Roi>();
+            for (ConnectedComponents.Component component :
+                    ConnectedComponents.findForegroundComponents(pixels, width, height, false)) {
+                if (component.area() < minArea) continue;
+                Roi roi = componentToRoi(component, width, height);
+                if (roi != null && (!excludeBorder || !touchesImageBorder(roi, width, height))) {
+                    rois.add(roi);
+                }
+            }
+            return (ByteProcessor) buildMaskFromRois(rois.toArray(new Roi[0]), width, height).getProcessor();
+        } finally {
+            ij.Prefs.blackBackground = savedBackground;
+            ij.Prefs.padEdges = savedPadding;
+            closeAlways(work);
+            if (filled != null) closeAlways(filled);
+        }
+    }
+
     public static ThresholdConfig captureThresholdConfig(ImagePlus work, ThresholdConfig fallback) {
         // ImageJ stores threshold state on the ImageProcessor, so we read it back from
         // the preview image after the user adjusts the Threshold window.
